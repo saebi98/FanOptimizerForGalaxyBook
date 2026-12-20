@@ -6,7 +6,8 @@
 </p>
 
 <p align="center">
-  <a href="#-한국어">한국어</a> &nbsp;|&nbsp; <a href="#-english">English</a>
+  <a href="#-한국어">한국어</a> &nbsp;|&nbsp; <a href="#-english">English</a> &nbsp;|&nbsp;
+  <a href="https://github.com/saebi98/FanOptimizerForGalaxyBook/raw/main/releases/FanOptimizerForGalaxyBook_Setup_v1.0.0.exe"><b>⬇ Download Installer v1.0.0 (Windows 64-bit, 3.4 MB)</b></a>
 </p>
 
 ---
@@ -36,8 +37,11 @@
   - **한글 / English 실시간 전환**: 상단 드롭다운 및 트레이 메뉴에서 재시작 없이 즉시 언어 전환
 
 ### 설치 및 실행
-- **일반 사용자 (권장)**: `dist/FanOptimizerForGalaxyBook_Setup_v1.0.0.exe` 설치 마법사를 실행합니다(관리자 권한 불필요, 시작 메뉴/제거 프로그램 자동 등록).
-- **포터블 실행**: `dist/FanOptimizerForGalaxyBook.exe` 단일 파일을 원하는 폴더에 두고 바로 실행합니다.
+- **Windows 설치 파일 다운로드 (일반 사용자 권장)**:
+  👉 **[FanOptimizerForGalaxyBook_Setup_v1.0.0.exe 다운로드 (3.4 MB)](https://github.com/saebi98/FanOptimizerForGalaxyBook/raw/main/releases/FanOptimizerForGalaxyBook_Setup_v1.0.0.exe)**
+  - 관리자 권한(UAC) 없이 설치되며, 시작 메뉴 바로가기 및 Windows `앱 및 기능` 제거 프로그램이 자동 등록됩니다.
+  - 처음 실행 시 Windows SmartScreen 경고가 뜨면 `추가 정보 → 실행`을 클릭하세요.
+- **포터블 실행**: 직접 빌드한 `dist/FanOptimizerForGalaxyBook.exe` 단일 파일을 원하는 폴더에 두고 바로 실행할 수 있습니다.
 
 ### 소스에서 직접 빌드
 - 사전 준비: Rust (`x86_64-pc-windows-gnullvm` 또는 `msvc`), 선택 사항으로 Inno Setup 6 (설치 파일 생성용)
@@ -74,8 +78,11 @@ cargo build --release
   - **Live Korean / English Switching**: Switch UI language anytime from the header dropdown or tray menu without restarting.
 
 ### Installation & Usage
-- **Windows Installer (Recommended)**: Run `dist/FanOptimizerForGalaxyBook_Setup_v1.0.0.exe` (per-user install, no UAC admin prompt required, includes Start Menu shortcuts and clean Uninstaller).
-- **Portable Executable**: Copy `dist/FanOptimizerForGalaxyBook.exe` anywhere and run directly.
+- **Download Windows Installer (Recommended)**:
+  👉 **[Download FanOptimizerForGalaxyBook_Setup_v1.0.0.exe (3.4 MB)](https://github.com/saebi98/FanOptimizerForGalaxyBook/raw/main/releases/FanOptimizerForGalaxyBook_Setup_v1.0.0.exe)**
+  - Per-user install (no UAC admin prompt required), includes Start Menu shortcuts and a clean Uninstaller in Windows Settings.
+  - If Windows SmartScreen appears on first launch, click `More info → Run anyway`.
+- **Portable Executable**: You can also run a self-built `dist/FanOptimizerForGalaxyBook.exe` directly from any folder.
 
 ### Build from Source
 - Prerequisites: Rust (`x86_64-pc-windows-gnullvm` or `msvc`), optional Inno Setup 6 (for building the Setup Installer)
