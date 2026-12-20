@@ -318,6 +318,74 @@ pub fn render_mode_rgba(profile_id: &str, high_alert: bool) -> (Vec<u8>, u32, u3
     (rgba, size as u32, size as u32)
 }
 
+/// Fixed neutral gray 32x32 Fan icon for the Windows taskbar & window titlebar
+/// (high visibility on both dark and light Windows 11 taskbars).
+pub fn render_taskbar_gray_rgba() -> (Vec<u8>, u32, u32) {
+    let size = 32usize;
+    let ss = 2usize;
+    let sw = size * ss;
+    let mut hi = vec![0u8; sw * sw * 4];
+    let cx = (sw as f32 - 1.0) / 2.0;
+    let cy = cx;
+    let radius = sw as f32 * 0.48;
+
+    for y in 0..sw {
+        for x in 0..sw {
+            let dx = (x as f32 - cx) / radius;
+            let dy = (y as f32 - cy) / radius;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > 1.0 {
+                continue;
+            }
+            let ang = dy.atan2(dx);
+            let mut col = [0x47_u8, 0x55_u8, 0x69_u8, 0xff_u8]; // #475569 slate gray
+
+            if (0.84..=0.98).contains(&r) {
+                col = [0x94, 0xa3, 0xb8, 0xff]; // #94a3b8 silver ring
+            } else if (0.74..0.84).contains(&r) {
+                col = [0x33, 0x41, 0x55, 0xff]; // #334155 inner bezel
+            } else if (0.18..=0.70).contains(&r) {
+                let twist = ang - r * 1.15;
+                let sector = (twist * 4.0 / std::f32::consts::TAU).rem_euclid(1.0);
+                if (0.08..=0.56).contains(&sector) {
+                    col = [0xcb, 0xd5, 0xe1, 0xff]; // #cbd5e1 light gray blades
+                }
+            }
+
+            if r <= 0.21 {
+                col = [0x94, 0xa3, 0xb8, 0xff];
+            }
+            if r <= 0.10 {
+                col = [0x33, 0x41, 0x55, 0xff];
+            }
+
+            let idx = (y * sw + x) * 4;
+            hi[idx..idx + 4].copy_from_slice(&col);
+        }
+    }
+
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let mut sums = [0u32; 4];
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let i = ((y * ss + sy) * sw + (x * ss + sx)) * 4;
+                    for c in 0..4 {
+                        sums[c] += hi[i + c] as u32;
+                    }
+                }
+            }
+            let oi = (y * size + x) * 4;
+            for c in 0..4 {
+                rgba[oi + c] = (sums[c] / 4) as u8;
+            }
+        }
+    }
+
+    (rgba, size as u32, size as u32)
+}
+
 pub fn build_mode_icon(profile_id: &str, high_alert: bool) -> Result<Icon, String> {
     let (rgba, w, h) = render_mode_rgba(profile_id, high_alert);
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())

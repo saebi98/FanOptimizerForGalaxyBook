@@ -1921,8 +1921,7 @@ fn apply_dark_theme(ctx: &egui::Context) {
 
 fn main() -> eframe::Result<()> {
     let start_minimized = std::env::args().any(|a| a == "--minimized");
-    let cfg = load_config(&app_dir().join("config.json"));
-    let (rgba, width, height) = tray::render_mode_rgba(&cfg.active_profile_id, false);
+    let (rgba, width, height) = tray::render_taskbar_gray_rgba();
     let win_icon = egui::IconData {
         rgba,
         width,
