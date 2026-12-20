@@ -325,9 +325,12 @@ impl FanMonitorApp {
                 .primary_temp_c
                 .map(|v| format!("{v:.1}°C"))
                 .unwrap_or_else(|| "--".to_string());
-            format!("[{pname}] {temp} | CPU {:.0}% — FanOptimizerForGalaxyBook", s.cpu_pct)
+            format!(
+                "[{pname}] {temp} | CPU {:.0}% — Fan Optimizer For Galaxy Book",
+                s.cpu_pct
+            )
         } else {
-            format!("[{pname}] — FanOptimizerForGalaxyBook")
+            format!("[{pname}] — Fan Optimizer For Galaxy Book")
         }
     }
 
@@ -711,8 +714,8 @@ impl eframe::App for FanMonitorApp {
                         )
                         .on_hover_text(t(
                             self.lang,
-                            "Windows 로그인 시 FanOptimizerForGalaxyBook을 시스템 트레이로 자동 실행합니다.",
-                            "Automatically launches FanOptimizerForGalaxyBook minimized to the system tray on Windows login.",
+                            "Windows 로그인 시 Fan Optimizer For Galaxy Book을 시스템 트레이로 자동 실행합니다.",
+                            "Automatically launches Fan Optimizer For Galaxy Book minimized to the system tray on Windows login.",
                         ));
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -800,8 +803,8 @@ impl eframe::App for FanMonitorApp {
                         ui.label(
                             RichText::new(t(
                                 self.lang,
-                                "FanOptimizerForGalaxyBook — 저소음 · 발열 제어 대시보드",
-                                "FanOptimizerForGalaxyBook — Quiet & Thermal Control Dashboard",
+                                "Fan Optimizer For Galaxy Book — 저소음 · 발열 제어 대시보드",
+                                "Fan Optimizer For Galaxy Book — Quiet & Thermal Control Dashboard",
                             ))
                             .size(18.0)
                             .strong()
@@ -1884,7 +1887,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("FanOptimizerForGalaxyBook — 갤럭시북 저소음·발열 최적화")
+            .with_title("Fan Optimizer For Galaxy Book — 갤럭시북 저소음·발열 최적화")
             .with_icon(win_icon)
             .with_inner_size([1260.0, 790.0])
             .with_min_inner_size([1060.0, 680.0])
@@ -1893,7 +1896,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "FanOptimizerForGalaxyBook",
+        "Fan Optimizer For Galaxy Book",
         options,
         Box::new(move |cc| Ok(Box::new(FanMonitorApp::new(cc, start_minimized)))),
     )

@@ -32,7 +32,7 @@ impl TrayController {
         let (menu, ids) = build_menu(active_profile, lang);
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
-            .with_tooltip("FanOptimizerForGalaxyBook")
+            .with_tooltip("Fan Optimizer For Galaxy Book")
             .with_menu(Box::new(menu))
             .build()
             .map_err(|e| e.to_string())?;
@@ -127,7 +127,11 @@ type MenuIds = (
 fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
     let menu = Menu::new();
     let item_open = MenuItem::new(
-        t(lang, "FanOptimizerForGalaxyBook 열기", "Open FanOptimizerForGalaxyBook"),
+        t(
+            lang,
+            "Fan Optimizer For Galaxy Book 열기",
+            "Open Fan Optimizer For Galaxy Book",
+        ),
         true,
         None,
     );
