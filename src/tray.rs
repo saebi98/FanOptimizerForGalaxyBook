@@ -4,11 +4,10 @@
 use std::sync::{Arc, Mutex};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
-use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
-use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, GW_OWNER,
-    SW_RESTORE, SW_SHOW,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
 };
 
 use crate::i18n::{profile_texts, t, Lang};
@@ -35,43 +34,45 @@ pub struct MenuIds {
     pub id_quit: MenuId,
 }
 
-/// Find this process's main top-level Win32 window (even if currently hidden!) and restore/focus it.
-pub fn restore_main_window_win32() {
-    struct SearchData {
-        pid: u32,
-        hwnd: HWND,
+/// Hide the exact Win32 window asynchronously (safe from any thread).
+pub fn hide_window_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
     }
-
-    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let data = &mut *(lparam as *mut SearchData);
-        let mut win_pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut win_pid);
-        if win_pid == data.pid && GetWindow(hwnd, GW_OWNER).is_null() {
-            // Pick our top-level application window (exclude tiny message-only/tray helper windows)
-            let mut rect: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
-            if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) != 0 {
-                let w = rect.right - rect.left;
-                let h = rect.bottom - rect.top;
-                if w >= 400 && h >= 300 {
-                    data.hwnd = hwnd;
-                    return 0; // stop enumeration
-                }
-            }
-        }
-        1 // continue
-    }
-
-    let mut data = SearchData {
-        pid: unsafe { GetCurrentProcessId() },
-        hwnd: std::ptr::null_mut(),
-    };
+    let hwnd = hwnd_raw as HWND;
     unsafe {
-        EnumWindows(Some(enum_cb), (&mut data as *mut SearchData) as LPARAM);
-        if !data.hwnd.is_null() {
-            ShowWindow(data.hwnd, SW_SHOW);
-            ShowWindow(data.hwnd, SW_RESTORE);
-            SetForegroundWindow(data.hwnd);
-        }
+        ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
+
+/// Restore and bring the exact Win32 window to the foreground (safe from tray background thread).
+pub fn restore_window_hwnd(hwnd_raw: isize) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe {
+        ShowWindowAsync(hwnd, SW_SHOW);
+        ShowWindowAsync(hwnd, SW_RESTORE);
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+        );
+        SetForegroundWindow(hwnd);
     }
 }
 
@@ -88,6 +89,7 @@ impl TrayController {
             .with_icon(icon)
             .with_tooltip("Fan Optimizer For Galaxy Book")
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .build()
             .map_err(|e| e.to_string())?;
 

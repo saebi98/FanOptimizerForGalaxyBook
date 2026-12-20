@@ -30,7 +30,8 @@ use power::{
     AppConfig, CustomPreset, PowerSettingsState, OVERLAY_BALANCED, OVERLAY_EFFICIENCY,
     OVERLAY_PERFORMANCE,
 };
-use tray::{poll_tray_events, restore_main_window_win32, TrayCommand, TrayController};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tray::{hide_window_hwnd, poll_tray_events, restore_window_hwnd, TrayCommand, TrayController};
 
 fn app_dir() -> PathBuf {
     std::env::current_exe()
@@ -88,6 +89,7 @@ struct FanMonitorApp {
     custom_draft: CustomPreset,
 
     // Window visibility / tray state
+    hwnd: isize,
     start_minimized_pending: bool,
     force_quit: bool,
     applying_power: bool,
@@ -117,6 +119,16 @@ impl FanMonitorApp {
             ),
         );
 
+        // Capture exact Win32 HWND directly from CreationContext (100% reliable!)
+        let hwnd: isize = cc
+            .window_handle()
+            .ok()
+            .and_then(|wh| match wh.as_raw() {
+                RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+                _ => None,
+            })
+            .unwrap_or(0);
+
         let tray = TrayController::new(&config.active_profile_id, lang).ok();
 
         let (tx, rx) = mpsc::channel::<BgEvent>();
@@ -131,8 +143,7 @@ impl FanMonitorApp {
                 for cmd in poll_tray_events(&shared_ids) {
                     match cmd {
                         TrayCommand::OpenWindow => {
-                            // Restore Win32 HWND directly so it wakes immediately even while hidden!
-                            restore_main_window_win32();
+                            restore_window_hwnd(hwnd);
                             ctx_tr.send_viewport_cmd(ViewportCommand::Visible(true));
                             ctx_tr.send_viewport_cmd(ViewportCommand::Minimized(false));
                             ctx_tr.send_viewport_cmd(ViewportCommand::Focus);
@@ -143,11 +154,10 @@ impl FanMonitorApp {
                         }
                         TrayCommand::Quit => {
                             let _ = tx_tr.send(BgEvent::Tray(TrayCommand::Quit));
-                            restore_main_window_win32();
+                            restore_window_hwnd(hwnd);
                             ctx_tr.send_viewport_cmd(ViewportCommand::Close);
                             ctx_tr.request_repaint();
-                            // Ensure clean exit even if hidden window doesn't process Close promptly
-                            thread::sleep(Duration::from_millis(250));
+                            thread::sleep(Duration::from_millis(200));
                             std::process::exit(0);
                         }
                         other => {
@@ -156,7 +166,7 @@ impl FanMonitorApp {
                         }
                     }
                 }
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(60));
             });
         }
 
@@ -244,6 +254,7 @@ impl FanMonitorApp {
             last_auto_switch: None,
             show_custom_dialog: false,
             custom_draft,
+            hwnd,
             start_minimized_pending: start_minimized,
             force_quit: false,
             applying_power: false,
@@ -485,7 +496,7 @@ impl FanMonitorApp {
                 }
                 BgEvent::Tray(cmd) => match cmd {
                     TrayCommand::OpenWindow => {
-                        restore_main_window_win32();
+                        restore_window_hwnd(self.hwnd);
                         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                         ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
                         ctx.send_viewport_cmd(ViewportCommand::Focus);
@@ -515,13 +526,13 @@ impl eframe::App for FanMonitorApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.start_minimized_pending {
             self.start_minimized_pending = false;
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            hide_window_hwnd(self.hwnd);
         }
 
-        // Intercept window close -> minimize to tray
+        // Intercept window close -> minimize to tray using Win32 SW_HIDE
         if ctx.input(|i| i.viewport().close_requested()) && !self.force_quit && self.config.minimize_to_tray {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+            hide_window_hwnd(self.hwnd);
         }
 
         self.process_events(ctx);
