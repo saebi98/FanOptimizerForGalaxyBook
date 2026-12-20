@@ -952,7 +952,7 @@ impl eframe::App for FanMonitorApp {
                     ("quiet", Color32::from_rgb(56, 189, 248)),
                     ("balanced", Color32::from_rgb(245, 158, 11)),
                     ("performance", Color32::from_rgb(239, 68, 68)),
-                    ("custom", Color32::from_rgb(168, 85, 247)),
+                    ("custom", Color32::from_rgb(134, 239, 172)),
                 ];
 
                 ui.columns(5, |cols| {

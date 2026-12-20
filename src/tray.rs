@@ -228,55 +228,89 @@ fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
     (menu, ids)
 }
 
-/// Pure-Rust 32x32 RGBA rounded-square icon with crisp bold 5x7 letter (U/Q/B/P/C).
+/// Pure-Rust 2x supersampled 32x32 Fan-Speed icon:
+/// - Circular dark fan housing
+/// - Outer speed-gauge arc representing mode fan speed level (90° -> 180° -> 270° -> 360°)
+/// - Mode-colored curved fan blades (Ultra Quiet=Emerald, Quiet=Cyan, Balanced=Amber, Performance=Red, Custom=Light Green)
 pub fn render_mode_rgba(profile_id: &str, high_alert: bool) -> (Vec<u8>, u32, u32) {
-    let (bg, fg, glyph): ([u8; 4], [u8; 4], &[&str; 7]) = match profile_id {
-        "ultra_quiet" => ([0x22, 0xc5, 0x5e, 0xff], [0x0f, 0x17, 0x2a, 0xff], &GLYPH_U),
-        "quiet" => ([0x38, 0xbd, 0xf8, 0xff], [0x0f, 0x17, 0x2a, 0xff], &GLYPH_Q),
-        "balanced" => ([0xf5, 0x9e, 0x0b, 0xff], [0x0f, 0x17, 0x2a, 0xff], &GLYPH_B),
-        "performance" => ([0xef, 0x44, 0x44, 0xff], [0xff, 0xff, 0xff, 0xff], &GLYPH_P),
-        _ => ([0xa8, 0x55, 0xf7, 0xff], [0xff, 0xff, 0xff, 0xff], &GLYPH_C),
-    };
-
-    let border = if high_alert && profile_id != "performance" {
-        [0xef, 0x44, 0x44, 0xff]
-    } else {
-        [0x0f, 0x17, 0x2a, 0xff]
+    // (accent_color, speed_arc_degrees, blade_count)
+    let (accent, arc_deg, blades): ([u8; 3], f32, f32) = match profile_id {
+        "ultra_quiet" => ([0x22, 0xc5, 0x5e], 90.0, 3.0),   // Emerald green, 1/4 speed arc
+        "quiet" => ([0x38, 0xbd, 0xf8], 165.0, 3.0),        // Sky cyan, 2/4 speed arc
+        "balanced" => ([0xf5, 0x9e, 0x0b], 245.0, 4.0),     // Amber, 3/4 speed arc
+        "performance" => ([0xef, 0x44, 0x44], 360.0, 5.0),  // Red, full 4/4 speed arc
+        _ => ([0x86, 0xef, 0xac], 210.0, 4.0),              // Light green (custom), 4-blade rotor
     };
 
     let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
+    let ss = 2usize;
+    let sw = size * ss;
+    let mut hi = vec![0u8; sw * sw * 4];
+    let cx = (sw as f32 - 1.0) / 2.0;
+    let cy = cx;
+    let radius = sw as f32 * 0.48;
 
-    for y in 0..size {
-        for x in 0..size {
-            let dx = if x < 6 { 6 - x } else if x >= size - 6 { x - (size - 7) } else { 0 };
-            let dy = if y < 6 { 6 - y } else if y >= size - 6 { y - (size - 7) } else { 0 };
-            let dist2 = dx * dx + dy * dy;
-            if dist2 > 36 {
+    for y in 0..sw {
+        for x in 0..sw {
+            let dx = (x as f32 - cx) / radius;
+            let dy = (y as f32 - cy) / radius;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r > 1.0 {
                 continue;
             }
-            let is_border = x < 2 || x >= size - 2 || y < 2 || y >= size - 2 || dist2 > 22;
-            let col = if is_border { border } else { bg };
-            let idx = (y * size + x) * 4;
-            rgba[idx..idx + 4].copy_from_slice(&col);
+            let ang = dy.atan2(dx); // -PI..PI
+
+            // Dark slate circular housing
+            let mut col = [0x0f_u8, 0x17_u8, 0x2a_u8, 0xff_u8];
+
+            // Outer speed-gauge arc (r in 0.78..0.97)
+            if (0.78..=0.97).contains(&r) {
+                let deg = (ang.to_degrees() - 135.0).rem_euclid(360.0);
+                if high_alert && profile_id != "performance" && r >= 0.89 {
+                    col = [0xef, 0x44, 0x44, 0xff];
+                } else if deg <= arc_deg {
+                    col = [accent[0], accent[1], accent[2], 0xff];
+                } else {
+                    col = [0x26, 0x34, 0x4a, 0xff];
+                }
+            } else if (0.18..=0.69).contains(&r) {
+                // Curved fan blades with spiral twist
+                let twist = ang - r * 1.15;
+                let sector = (twist * blades / std::f32::consts::TAU).rem_euclid(1.0);
+                if (0.08..=0.56).contains(&sector) {
+                    col = [accent[0], accent[1], accent[2], 0xff];
+                }
+            }
+
+            // Center hub
+            if r <= 0.21 {
+                col = [0xe2, 0xe8, 0xf0, 0xff];
+            }
+            if r <= 0.10 {
+                col = [0x0f, 0x17, 0x2a, 0xff];
+            }
+
+            let idx = (y * sw + x) * 4;
+            hi[idx..idx + 4].copy_from_slice(&col);
         }
     }
 
-    let ox = 8usize;
-    let oy = 5usize;
-    for (gy, row) in glyph.iter().enumerate() {
-        for (gx, ch) in row.bytes().enumerate() {
-            if ch == b'#' {
-                for sy in 0..3 {
-                    for sx in 0..3 {
-                        let px = ox + gx * 3 + sx;
-                        let py = oy + gy * 3 + sy;
-                        if px < size && py < size {
-                            let idx = (py * size + px) * 4;
-                            rgba[idx..idx + 4].copy_from_slice(&fg);
-                        }
+    // 2x2 box-filter downsample to 32x32 for smooth anti-aliased edges
+    let mut rgba = vec![0u8; size * size * 4];
+    for y in 0..size {
+        for x in 0..size {
+            let mut sums = [0u32; 4];
+            for sy in 0..ss {
+                for sx in 0..ss {
+                    let i = ((y * ss + sy) * sw + (x * ss + sx)) * 4;
+                    for c in 0..4 {
+                        sums[c] += hi[i + c] as u32;
                     }
                 }
+            }
+            let oi = (y * size + x) * 4;
+            for c in 0..4 {
+                rgba[oi + c] = (sums[c] / 4) as u8;
             }
         }
     }
@@ -288,53 +322,3 @@ pub fn build_mode_icon(profile_id: &str, high_alert: bool) -> Result<Icon, Strin
     let (rgba, w, h) = render_mode_rgba(profile_id, high_alert);
     Icon::from_rgba(rgba, w, h).map_err(|e| e.to_string())
 }
-
-const GLYPH_U: [&str; 7] = [
-    "#...#",
-    "#...#",
-    "#...#",
-    "#...#",
-    "#...#",
-    "#...#",
-    ".###.",
-];
-
-const GLYPH_Q: [&str; 7] = [
-    ".###.",
-    "#...#",
-    "#...#",
-    "#...#",
-    "#.#.#",
-    "#..##",
-    ".##.#",
-];
-
-const GLYPH_B: [&str; 7] = [
-    "####.",
-    "#...#",
-    "#...#",
-    "####.",
-    "#...#",
-    "#...#",
-    "####.",
-];
-
-const GLYPH_P: [&str; 7] = [
-    "####.",
-    "#...#",
-    "#...#",
-    "####.",
-    "#....",
-    "#....",
-    "#....",
-];
-
-const GLYPH_C: [&str; 7] = [
-    ".####",
-    "#....",
-    "#....",
-    "#....",
-    "#....",
-    "#....",
-    ".####",
-];
