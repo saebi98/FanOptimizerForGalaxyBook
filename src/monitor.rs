@@ -380,6 +380,50 @@ extern "system" {
         buffer: *mut u8,
         returned_length: *mut u32,
     ) -> i32;
+    fn GetSystemFirmwareTable(
+        firmware_table_provider_signature: u32,
+        firmware_table_id: u32,
+        p_firmware_table_buffer: *mut u8,
+        buffer_size: u32,
+    ) -> u32;
+}
+
+/// Read the PC's hardware maximum supported CPU clock (MHz) from SMBIOS Type 4 (Processor Information).
+/// Independent of active Windows power mode / throttling settings.
+pub fn read_hardware_max_clock_mhz(fallback_base_mhz: u32) -> u32 {
+    const RSMB_SIG: u32 = 0x5253_4D42; // 'RSMB'
+    let sz = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, std::ptr::null_mut(), 0) };
+    if sz > 12 {
+        let mut buf = vec![0u8; sz as usize];
+        let written = unsafe { GetSystemFirmwareTable(RSMB_SIG, 0, buf.as_mut_ptr(), sz) };
+        if written > 12 {
+            let mut best_max: u32 = 0;
+            let mut i = 8usize;
+            while i + 4 < buf.len() {
+                let rec_type = buf[i];
+                let rec_len = buf[i + 1] as usize;
+                if rec_len < 4 || i + rec_len > buf.len() {
+                    break;
+                }
+                if rec_type == 4 && rec_len >= 24 {
+                    let max_speed = u16::from_le_bytes([buf[i + 20], buf[i + 21]]) as u32;
+                    if (1000..=9000).contains(&max_speed) {
+                        best_max = best_max.max(max_speed);
+                    }
+                }
+                i += rec_len;
+                while i + 1 < buf.len() && !(buf[i] == 0 && buf[i + 1] == 0) {
+                    i += 1;
+                }
+                i += 2;
+            }
+            if best_max > 0 {
+                return best_max;
+            }
+        }
+    }
+    // Safe fallback if BIOS SMBIOS table doesn't report MaxSpeed
+    fallback_base_mhz.saturating_mul(2).clamp(3000, 6000)
 }
 
 /// Detect per-core P / E / LP-E classification using Win32 GetLogicalProcessorInformationEx.
@@ -492,6 +536,7 @@ pub struct SystemMonitor {
     pdh_perf: PdhCpuPerfReader,
     core_kinds: Vec<CoreKind>,
     core_peak_mhz: Vec<u32>,
+    hardware_max_clock_mhz: u32,
     last_gpu: GpuSnapshot,
     last_gpu_poll: f64,
     pub header: HardwareHeader,
@@ -510,12 +555,15 @@ impl SystemMonitor {
         let n = sys.cpus().len();
         let header = read_hardware_header(&sys);
         let core_kinds = detect_core_kinds(n);
+        let base_fallback = sys.cpus().iter().map(|c| c.frequency() as u32).max().unwrap_or(2100);
+        let hardware_max_clock_mhz = read_hardware_max_clock_mhz(base_fallback);
         Self {
             sys,
             pdh: PdhThermalReader::new(),
             pdh_perf: PdhCpuPerfReader::new(n),
             core_kinds,
             core_peak_mhz: vec![0; n],
+            hardware_max_clock_mhz,
             last_gpu: GpuSnapshot::default(),
             last_gpu_poll: 0.0,
             header,
@@ -550,7 +598,6 @@ impl SystemMonitor {
         let perf_pcts = self.pdh_perf.read_perf_pct(n_cpus);
 
         let mut cores = Vec::with_capacity(n_cpus);
-        let mut global_max_mhz: u32 = 2500;
         let mut max_live_mhz: u64 = 0;
 
         for (idx, cpu) in self.sys.cpus().iter().enumerate() {
@@ -581,7 +628,6 @@ impl SystemMonitor {
             }
             let max_mhz = self.core_peak_mhz.get(idx).copied().unwrap_or(base_mhz).max(cur_mhz);
 
-            global_max_mhz = global_max_mhz.max(max_mhz).max(cur_mhz);
             max_live_mhz = max_live_mhz.max(cur_mhz as u64);
             cores.push(CoreTelemetry {
                 id: idx,
@@ -592,8 +638,8 @@ impl SystemMonitor {
                 max_mhz,
             });
         }
-        // Round unified clock scale up to nearest 500 MHz (0.5 GHz) for crisp uniform comparison
-        let global_clock_scale_mhz = ((global_max_mhz + 499) / 500) * 500;
+        // Fixed unified scale based on this PC's hardware maximum supported CPU clock (SMBIOS Type 4)
+        let global_clock_scale_mhz = self.hardware_max_clock_mhz;
         let cpu_freq_mhz = max_live_mhz;
 
         let total_mem = self.sys.total_memory() as f64;
