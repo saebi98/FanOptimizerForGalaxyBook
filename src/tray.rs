@@ -1,10 +1,19 @@
-//! Native Win32 System Tray with mode-coded U/Q/B/P/C color icons and right-click menu.
+//! Native Win32 System Tray with mode-coded U/Q/B/P/C color icons, right-click menu,
+//! and background event listener so clicking the tray icon reliably restores a hidden window.
 
+use std::sync::{Arc, Mutex};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindow, GetWindowThreadProcessId, SetForegroundWindow, ShowWindow, GW_OWNER,
+    SW_RESTORE, SW_SHOW,
+};
 
 use crate::i18n::{profile_texts, t, Lang};
 
+#[derive(Clone, Debug)]
 pub enum TrayCommand {
     OpenWindow,
     SelectMode(String),
@@ -13,17 +22,62 @@ pub enum TrayCommand {
     Quit,
 }
 
+#[derive(Clone)]
+pub struct MenuIds {
+    pub id_open: MenuId,
+    pub id_ultra: MenuId,
+    pub id_quiet: MenuId,
+    pub id_bal: MenuId,
+    pub id_perf: MenuId,
+    pub id_custom: MenuId,
+    pub id_logs: MenuId,
+    pub id_lang: MenuId,
+    pub id_quit: MenuId,
+}
+
+/// Find this process's main top-level Win32 window (even if currently hidden!) and restore/focus it.
+pub fn restore_main_window_win32() {
+    struct SearchData {
+        pid: u32,
+        hwnd: HWND,
+    }
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let data = &mut *(lparam as *mut SearchData);
+        let mut win_pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid == data.pid && GetWindow(hwnd, GW_OWNER).is_null() {
+            // Pick our top-level application window (exclude tiny message-only/tray helper windows)
+            let mut rect: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+            if windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect) != 0 {
+                let w = rect.right - rect.left;
+                let h = rect.bottom - rect.top;
+                if w >= 400 && h >= 300 {
+                    data.hwnd = hwnd;
+                    return 0; // stop enumeration
+                }
+            }
+        }
+        1 // continue
+    }
+
+    let mut data = SearchData {
+        pid: unsafe { GetCurrentProcessId() },
+        hwnd: std::ptr::null_mut(),
+    };
+    unsafe {
+        EnumWindows(Some(enum_cb), (&mut data as *mut SearchData) as LPARAM);
+        if !data.hwnd.is_null() {
+            ShowWindow(data.hwnd, SW_SHOW);
+            ShowWindow(data.hwnd, SW_RESTORE);
+            SetForegroundWindow(data.hwnd);
+        }
+    }
+}
+
 pub struct TrayController {
     tray: TrayIcon,
-    id_open: MenuId,
-    id_ultra: MenuId,
-    id_quiet: MenuId,
-    id_bal: MenuId,
-    id_perf: MenuId,
-    id_custom: MenuId,
-    id_logs: MenuId,
-    id_lang: MenuId,
-    id_quit: MenuId,
+    ids: Arc<Mutex<MenuIds>>,
 }
 
 impl TrayController {
@@ -39,16 +93,12 @@ impl TrayController {
 
         Ok(Self {
             tray,
-            id_open: ids.0,
-            id_ultra: ids.1,
-            id_quiet: ids.2,
-            id_bal: ids.3,
-            id_perf: ids.4,
-            id_custom: ids.5,
-            id_logs: ids.6,
-            id_lang: ids.7,
-            id_quit: ids.8,
+            ids: Arc::new(Mutex::new(ids)),
         })
+    }
+
+    pub fn shared_ids(&self) -> Arc<Mutex<MenuIds>> {
+        Arc::clone(&self.ids)
     }
 
     pub fn update_visual(&mut self, active_profile: &str, high_alert: bool, tooltip: &str) {
@@ -59,70 +109,60 @@ impl TrayController {
     }
 
     pub fn rebuild_menu(&mut self, active_profile: &str, lang: Lang) {
-        let (menu, ids) = build_menu(active_profile, lang);
-        self.id_open = ids.0;
-        self.id_ultra = ids.1;
-        self.id_quiet = ids.2;
-        self.id_bal = ids.3;
-        self.id_perf = ids.4;
-        self.id_custom = ids.5;
-        self.id_logs = ids.6;
-        self.id_lang = ids.7;
-        self.id_quit = ids.8;
+        let (menu, new_ids) = build_menu(active_profile, lang);
+        if let Ok(mut guard) = self.ids.lock() {
+            *guard = new_ids;
+        }
         self.tray.set_menu(Some(Box::new(menu)));
     }
+}
 
-    pub fn poll_commands(&self) -> Vec<TrayCommand> {
-        let mut cmds = Vec::new();
-        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-            if let TrayIconEvent::Click {
+/// Poll both tray icon clicks and menu events (designed to be called from a dedicated background thread).
+pub fn poll_tray_events(shared_ids: &Arc<Mutex<MenuIds>>) -> Vec<TrayCommand> {
+    let mut cmds = Vec::new();
+    while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+        match ev {
+            TrayIconEvent::Click {
                 button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
                 ..
             }
             | TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
-            } = ev
-            {
+            } => {
                 cmds.push(TrayCommand::OpenWindow);
             }
+            _ => {}
         }
-        while let Ok(ev) = MenuEvent::receiver().try_recv() {
-            if ev.id == self.id_open {
-                cmds.push(TrayCommand::OpenWindow);
-            } else if ev.id == self.id_ultra {
-                cmds.push(TrayCommand::SelectMode("ultra_quiet".into()));
-            } else if ev.id == self.id_quiet {
-                cmds.push(TrayCommand::SelectMode("quiet".into()));
-            } else if ev.id == self.id_bal {
-                cmds.push(TrayCommand::SelectMode("balanced".into()));
-            } else if ev.id == self.id_perf {
-                cmds.push(TrayCommand::SelectMode("performance".into()));
-            } else if ev.id == self.id_custom {
-                cmds.push(TrayCommand::SelectMode("custom".into()));
-            } else if ev.id == self.id_logs {
-                cmds.push(TrayCommand::OpenLogs);
-            } else if ev.id == self.id_lang {
-                cmds.push(TrayCommand::ToggleLang);
-            } else if ev.id == self.id_quit {
-                cmds.push(TrayCommand::Quit);
-            }
-        }
-        cmds
     }
-}
 
-type MenuIds = (
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-    MenuId,
-);
+    while let Ok(ev) = MenuEvent::receiver().try_recv() {
+        let Ok(ids) = shared_ids.lock() else {
+            continue;
+        };
+        if ev.id == ids.id_open {
+            cmds.push(TrayCommand::OpenWindow);
+        } else if ev.id == ids.id_ultra {
+            cmds.push(TrayCommand::SelectMode("ultra_quiet".into()));
+        } else if ev.id == ids.id_quiet {
+            cmds.push(TrayCommand::SelectMode("quiet".into()));
+        } else if ev.id == ids.id_bal {
+            cmds.push(TrayCommand::SelectMode("balanced".into()));
+        } else if ev.id == ids.id_perf {
+            cmds.push(TrayCommand::SelectMode("performance".into()));
+        } else if ev.id == ids.id_custom {
+            cmds.push(TrayCommand::SelectMode("custom".into()));
+        } else if ev.id == ids.id_logs {
+            cmds.push(TrayCommand::OpenLogs);
+        } else if ev.id == ids.id_lang {
+            cmds.push(TrayCommand::ToggleLang);
+        } else if ev.id == ids.id_quit {
+            cmds.push(TrayCommand::Quit);
+        }
+    }
+    cmds
+}
 
 fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
     let menu = Menu::new();
@@ -172,17 +212,17 @@ fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
     let _ = menu.append(&i_lang);
     let _ = menu.append(&i_quit);
 
-    let ids = (
-        item_open.id().clone(),
-        i_ultra.id().clone(),
-        i_quiet.id().clone(),
-        i_bal.id().clone(),
-        i_perf.id().clone(),
-        i_custom.id().clone(),
-        i_logs.id().clone(),
-        i_lang.id().clone(),
-        i_quit.id().clone(),
-    );
+    let ids = MenuIds {
+        id_open: item_open.id().clone(),
+        id_ultra: i_ultra.id().clone(),
+        id_quiet: i_quiet.id().clone(),
+        id_bal: i_bal.id().clone(),
+        id_perf: i_perf.id().clone(),
+        id_custom: i_custom.id().clone(),
+        id_logs: i_logs.id().clone(),
+        id_lang: i_lang.id().clone(),
+        id_quit: i_quit.id().clone(),
+    };
     (menu, ids)
 }
 

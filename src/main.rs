@@ -30,7 +30,7 @@ use power::{
     AppConfig, CustomPreset, PowerSettingsState, OVERLAY_BALANCED, OVERLAY_EFFICIENCY,
     OVERLAY_PERFORMANCE,
 };
-use tray::{TrayCommand, TrayController};
+use tray::{poll_tray_events, restore_main_window_win32, TrayCommand, TrayController};
 
 fn app_dir() -> PathBuf {
     std::env::current_exe()
@@ -58,6 +58,7 @@ enum BgEvent {
         msg: String,
         new_state: PowerSettingsState,
     },
+    Tray(TrayCommand),
 }
 
 struct FanMonitorApp {
@@ -119,6 +120,45 @@ impl FanMonitorApp {
         let tray = TrayController::new(&config.active_profile_id, lang).ok();
 
         let (tx, rx) = mpsc::channel::<BgEvent>();
+
+        // Background thread 0: dedicated tray event listener (always active even when window is hidden!)
+        if let Some(ref tr_ctrl) = tray {
+            let shared_ids = tr_ctrl.shared_ids();
+            let tx_tr = tx.clone();
+            let ctx_tr = cc.egui_ctx.clone();
+            let log_dir_tr = log_dir.clone();
+            thread::spawn(move || loop {
+                for cmd in poll_tray_events(&shared_ids) {
+                    match cmd {
+                        TrayCommand::OpenWindow => {
+                            // Restore Win32 HWND directly so it wakes immediately even while hidden!
+                            restore_main_window_win32();
+                            ctx_tr.send_viewport_cmd(ViewportCommand::Visible(true));
+                            ctx_tr.send_viewport_cmd(ViewportCommand::Minimized(false));
+                            ctx_tr.send_viewport_cmd(ViewportCommand::Focus);
+                            ctx_tr.request_repaint();
+                        }
+                        TrayCommand::OpenLogs => {
+                            open_folder_in_explorer(&log_dir_tr);
+                        }
+                        TrayCommand::Quit => {
+                            let _ = tx_tr.send(BgEvent::Tray(TrayCommand::Quit));
+                            restore_main_window_win32();
+                            ctx_tr.send_viewport_cmd(ViewportCommand::Close);
+                            ctx_tr.request_repaint();
+                            // Ensure clean exit even if hidden window doesn't process Close promptly
+                            thread::sleep(Duration::from_millis(250));
+                            std::process::exit(0);
+                        }
+                        other => {
+                            let _ = tx_tr.send(BgEvent::Tray(other));
+                            ctx_tr.request_repaint();
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(80));
+            });
+        }
 
         let gpu_paused = compute_gpu_paused(&config);
         let poll_shared = Arc::new(Mutex::new(SharedPollSettings {
@@ -443,36 +483,29 @@ impl FanMonitorApp {
                         tr.rebuild_menu(&self.config.active_profile_id, self.lang);
                     }
                 }
-            }
-        }
-
-        // 2. Native tray events
-        let tray_cmds = self
-            .tray
-            .as_ref()
-            .map(|tr| tr.poll_commands())
-            .unwrap_or_default();
-        for cmd in tray_cmds {
-            match cmd {
-                TrayCommand::OpenWindow => {
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                TrayCommand::SelectMode(pid) => {
-                    self.select_profile(pid, ctx);
-                }
-                TrayCommand::OpenLogs => {
-                    open_folder_in_explorer(&self.log_dir);
-                }
-                TrayCommand::ToggleLang => {
-                    self.set_language(self.lang.toggle());
-                }
-                TrayCommand::Quit => {
-                    self.force_quit = true;
-                    self.logger.log_event("APP", "FanOptimizerForGalaxyBook exited from tray");
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
+                BgEvent::Tray(cmd) => match cmd {
+                    TrayCommand::OpenWindow => {
+                        restore_main_window_win32();
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    }
+                    TrayCommand::SelectMode(pid) => {
+                        self.select_profile(pid, ctx);
+                    }
+                    TrayCommand::OpenLogs => {
+                        open_folder_in_explorer(&self.log_dir);
+                    }
+                    TrayCommand::ToggleLang => {
+                        self.set_language(self.lang.toggle());
+                    }
+                    TrayCommand::Quit => {
+                        self.force_quit = true;
+                        self.logger
+                            .log_event("APP", "FanOptimizerForGalaxyBook exited from tray");
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                },
             }
         }
     }
