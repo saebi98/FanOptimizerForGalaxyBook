@@ -10,14 +10,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE, SW_RESTORE, SW_SHOW,
 };
 
-use crate::i18n::{profile_texts, t, Lang};
+use crate::i18n::profile_texts;
 
 #[derive(Clone, Debug)]
 pub enum TrayCommand {
     OpenWindow,
     SelectMode(String),
     OpenLogs,
-    ToggleLang,
     Quit,
 }
 
@@ -30,7 +29,6 @@ pub struct MenuIds {
     pub id_perf: MenuId,
     pub id_custom: MenuId,
     pub id_logs: MenuId,
-    pub id_lang: MenuId,
     pub id_quit: MenuId,
 }
 
@@ -82,9 +80,9 @@ pub struct TrayController {
 }
 
 impl TrayController {
-    pub fn new(active_profile: &str, lang: Lang) -> Result<Self, String> {
+    pub fn new(active_profile: &str) -> Result<Self, String> {
         let icon = build_mode_icon(active_profile, false)?;
-        let (menu, ids) = build_menu(active_profile, lang);
+        let (menu, ids) = build_menu(active_profile);
         let tray = TrayIconBuilder::new()
             .with_icon(icon)
             .with_tooltip("Fan Optimizer For Galaxy Book")
@@ -110,8 +108,8 @@ impl TrayController {
         let _ = self.tray.set_tooltip(Some(tooltip));
     }
 
-    pub fn rebuild_menu(&mut self, active_profile: &str, lang: Lang) {
-        let (menu, new_ids) = build_menu(active_profile, lang);
+    pub fn rebuild_menu(&mut self, active_profile: &str) {
+        let (menu, new_ids) = build_menu(active_profile);
         if let Ok(mut guard) = self.ids.lock() {
             *guard = new_ids;
         }
@@ -157,8 +155,6 @@ pub fn poll_tray_events(shared_ids: &Arc<Mutex<MenuIds>>) -> Vec<TrayCommand> {
             cmds.push(TrayCommand::SelectMode("custom".into()));
         } else if ev.id == ids.id_logs {
             cmds.push(TrayCommand::OpenLogs);
-        } else if ev.id == ids.id_lang {
-            cmds.push(TrayCommand::ToggleLang);
         } else if ev.id == ids.id_quit {
             cmds.push(TrayCommand::Quit);
         }
@@ -166,28 +162,16 @@ pub fn poll_tray_events(shared_ids: &Arc<Mutex<MenuIds>>) -> Vec<TrayCommand> {
     cmds
 }
 
-fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
+fn build_menu(active_profile: &str) -> (Menu, MenuIds) {
     let menu = Menu::new();
-    let item_open = MenuItem::new(
-        t(
-            lang,
-            "Fan Optimizer For Galaxy Book 열기",
-            "Open Fan Optimizer For Galaxy Book",
-        ),
-        true,
-        None,
-    );
+    let item_open = MenuItem::new("Open Fan Optimizer For Galaxy Book", true, None);
     let _ = menu.append(&item_open);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
     let mk_mode = |pid: &str| {
-        let (name, _, _) = profile_texts(pid, lang);
+        let (name, _, _) = profile_texts(pid);
         let mark = if pid == active_profile { "✓ " } else { "    " };
-        let label = match lang {
-            Lang::Ko => format!("{mark}모드: {name}"),
-            Lang::En => format!("{mark}Mode: {name}"),
-        };
-        MenuItem::new(label, true, None)
+        MenuItem::new(format!("{mark}Mode: {name}"), true, None)
     };
 
     let i_ultra = mk_mode("ultra_quiet");
@@ -203,15 +187,9 @@ fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
     let _ = menu.append(&i_custom);
     let _ = menu.append(&PredefinedMenuItem::separator());
 
-    let i_logs = MenuItem::new(t(lang, "로그 폴더", "Logs"), true, None);
-    let i_lang = MenuItem::new(
-        t(lang, "언어 전환 (English)", "Switch Language (한국어)"),
-        true,
-        None,
-    );
-    let i_quit = MenuItem::new(t(lang, "완전 종료", "Quit"), true, None);
+    let i_logs = MenuItem::new("Open Logs", true, None);
+    let i_quit = MenuItem::new("Quit", true, None);
     let _ = menu.append(&i_logs);
-    let _ = menu.append(&i_lang);
     let _ = menu.append(&i_quit);
 
     let ids = MenuIds {
@@ -222,7 +200,6 @@ fn build_menu(active_profile: &str, lang: Lang) -> (Menu, MenuIds) {
         id_perf: i_perf.id().clone(),
         id_custom: i_custom.id().clone(),
         id_logs: i_logs.id().clone(),
-        id_lang: i_lang.id().clone(),
         id_quit: i_quit.id().clone(),
     };
     (menu, ids)

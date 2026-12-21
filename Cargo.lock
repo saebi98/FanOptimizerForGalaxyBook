@@ -661,6 +661,7 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "eframe",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "sysinfo",

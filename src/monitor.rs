@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATU
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ};
 use winreg::RegKey;
 
-use crate::i18n::{samsung_mode_label, t, Lang};
+use crate::i18n::samsung_mode_label;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -156,7 +156,7 @@ pub struct SamsungModeStatus {
     pub label: String,
 }
 
-pub fn read_samsung_mode(lang: Lang) -> SamsungModeStatus {
+pub fn read_samsung_mode() -> SamsungModeStatus {
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     if let Ok(k) = hklm.open_subkey_with_flags(
         r"SOFTWARE\Samsung\SamsungSettings\ModulePerformance",
@@ -166,7 +166,7 @@ pub fn read_samsung_mode(lang: Lang) -> SamsungModeStatus {
             let raw = val.trim().to_string();
             return SamsungModeStatus {
                 supported: true,
-                label: samsung_mode_label(&raw, lang),
+                label: samsung_mode_label(&raw),
                 raw_value: raw,
             };
         }
@@ -174,7 +174,7 @@ pub fn read_samsung_mode(lang: Lang) -> SamsungModeStatus {
             let raw = val.to_string();
             return SamsungModeStatus {
                 supported: true,
-                label: samsung_mode_label(&raw, lang),
+                label: samsung_mode_label(&raw),
                 raw_value: raw,
             };
         }
@@ -577,7 +577,6 @@ impl SystemMonitor {
         gpu_paused_for_quiet: bool,
         boost_mode: u32,
         cooling_policy: u32,
-        lang: Lang,
     ) -> TelemetrySnapshot {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -655,7 +654,7 @@ impl SystemMonitor {
         let (battery_pct, ac_plugged) = read_battery_status();
         let thermal_zones = self.pdh.read_celsius();
         let primary_temp_c = thermal_zones.values().copied().reduce(f32::max);
-        let samsung_mode = read_samsung_mode(lang);
+        let samsung_mode = read_samsung_mode();
 
         let gpu = if gpu_paused_for_quiet {
             GpuSnapshot {
@@ -704,7 +703,6 @@ impl SystemMonitor {
             boost_mode,
             cooling_policy,
             &procs,
-            lang,
         );
 
         TelemetrySnapshot {
@@ -755,7 +753,6 @@ fn assess_noise(
     boost_mode: u32,
     cooling_policy: u32,
     top_procs: &[ProcessEntry],
-    lang: Lang,
 ) -> NoiseAssessment {
     let mut score: u32 = 0;
     let mut reasons = Vec::new();
@@ -764,16 +761,10 @@ fn assess_noise(
     if let Some(temp) = primary_temp {
         if temp >= 68.0 {
             score += 45;
-            reasons.push(match lang {
-                Lang::Ko => format!("시스템 온도가 {temp:.1}°C로 높아 팬이 고속 회전할 수 있습니다."),
-                Lang::En => format!("System temperature is high ({temp:.1}°C); fans may ramp up."),
-            });
+            reasons.push(format!("System temperature is high ({temp:.1}°C); fans may ramp up."));
         } else if temp >= 55.0 {
             score += 25;
-            reasons.push(match lang {
-                Lang::Ko => format!("시스템 온도가 {temp:.1}°C로 다소 따뜻합니다."),
-                Lang::En => format!("System temperature is warm ({temp:.1}°C)."),
-            });
+            reasons.push(format!("System temperature is warm ({temp:.1}°C)."));
         } else if temp >= 45.0 {
             score += 10;
         }
@@ -781,111 +772,61 @@ fn assess_noise(
 
     if cpu_pct >= 50.0 {
         score += 25;
-        reasons.push(match lang {
-            Lang::Ko => format!("CPU 사용률이 {cpu_pct:.0}%로 높습니다."),
-            Lang::En => format!("CPU utilization is high ({cpu_pct:.0}%)."),
-        });
+        reasons.push(format!("CPU utilization is high ({cpu_pct:.0}%)."));
     } else if cpu_pct >= 25.0 {
         score += 12;
     }
 
     if boost_mode == 2 {
         score += 15;
-        reasons.push(
-            t(
-                lang,
-                "CPU 터보 부스트가 '적극적' 상태라 순간 팬 급가속이 발생합니다.",
-                "CPU Turbo Boost is 'Aggressive', causing sudden fan spin-ups.",
-            )
-            .to_string(),
-        );
-        recs.push(
-            t(
-                lang,
-                "'초저소음' 또는 '저소음' 모드로 전환하여 터보 부스트를 끄세요.",
-                "Switch to 'Ultra Quiet' or 'Quiet' mode to disable Turbo Boost.",
-            )
-            .to_string(),
-        );
+        reasons.push("CPU Turbo Boost is 'Aggressive', causing sudden fan spin-ups.".to_string());
+        recs.push("Switch to 'Ultra Quiet' or 'Quiet' mode to disable Turbo Boost.".to_string());
     } else if matches!(boost_mode, 1 | 4 | 5 | 6) {
         score += 8;
     }
 
     if cooling_policy == 1 {
         score += 8;
-        recs.push(
-            t(
-                lang,
-                "냉각 정책을 '수동(Passive)'으로 바꾸면 팬 가속 전에 클럭을 먼저 조절합니다.",
-                "Use 'Passive' cooling policy to throttle clocks before spinning up fans.",
-            )
-            .to_string(),
-        );
+        recs.push("Use 'Passive' cooling policy to throttle clocks before spinning up fans.".to_string());
     }
 
     if sam_mode.supported && (sam_mode.raw_value == "2" || sam_mode.raw_value == "6") {
         score += 10;
-        recs.push(match lang {
-            Lang::Ko => format!(
-                "Samsung Settings가 현재 '{}'입니다. Fn+F11로 '조용함/무소음'을 병행하면 효과가 극대화됩니다.",
-                sam_mode.label
-            ),
-            Lang::En => format!(
-                "Samsung Settings is currently '{}'. Press Fn+F11 to set Quiet/Silent for maximum noise reduction.",
-                sam_mode.label
-            ),
-        });
+        recs.push(format!(
+            "Samsung Settings is currently '{}'. Press Fn+F11 to set Quiet/Silent for maximum noise reduction.",
+            sam_mode.label
+        ));
     }
 
     if gpu.available && !gpu.paused_for_quiet {
         if let Some(w) = gpu.power_w {
             if w >= 8.0 {
                 score += 12;
-                reasons.push(match lang {
-                    Lang::Ko => format!("외장 GPU({})가 {w:.1}W 전력을 소비 중입니다.", gpu.name),
-                    Lang::En => format!("Discrete GPU ({}) is drawing {w:.1}W.", gpu.name),
-                });
+                reasons.push(format!("Discrete GPU ({}) is drawing {w:.1}W.", gpu.name));
             }
         }
     }
 
     if let Some(p) = top_procs.first() {
         if p.cpu_pct >= 15.0 {
-            reasons.push(match lang {
-                Lang::Ko => format!("'{}' 프로세스가 CPU {:.1}%를 사용 중입니다.", p.name, p.cpu_pct),
-                Lang::En => format!("Process '{}' is using {:.1}% CPU.", p.name, p.cpu_pct),
-            });
+            reasons.push(format!("Process '{}' is using {:.1}% CPU.", p.name, p.cpu_pct));
         }
     }
 
     score = score.min(100);
     let (level, headline) = if score >= 55 {
-        (RiskLevel::High, t(lang, "팬 소음 위험 높음", "High Fan Noise Risk"))
+        (RiskLevel::High, "High Fan Noise Risk")
     } else if score >= 28 {
-        (RiskLevel::Moderate, t(lang, "팬 작동 가능 구간", "Moderate Thermal Load"))
+        (RiskLevel::Moderate, "Moderate Thermal Load")
     } else {
-        (RiskLevel::Quiet, t(lang, "저소음 최적 상태", "Optimal Quiet State"))
+        (RiskLevel::Quiet, "Optimal Quiet State")
     };
 
     if reasons.is_empty() {
-        reasons.push(
-            t(
-                lang,
-                "온도와 CPU 부하가 안정적이며 팬 소음이 최소화되는 구간입니다.",
-                "Temperatures and CPU load are stable in the quiet operating zone.",
-            )
-            .to_string(),
-        );
+        reasons.push("Temperatures and CPU load are stable in the quiet operating zone.".to_string());
     }
     if recs.is_empty() {
-        recs.push(
-            t(
-                lang,
-                "현재 설정이 경량 작업 저소음 환경에 잘 맞습니다.",
-                "Current settings are well-tuned for quiet lightweight work.",
-            )
-            .to_string(),
-        );
+        recs.push("Current settings are well-tuned for quiet lightweight work.".to_string());
     }
 
     NoiseAssessment {

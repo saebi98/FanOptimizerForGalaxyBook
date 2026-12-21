@@ -7,9 +7,10 @@ mod power;
 mod tray;
 
 use eframe::egui::{
-    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout,
-    Pos2, Rect, RichText, Rounding, Sense, Shape, Stroke, Vec2, ViewportCommand,
+    self, Align, Color32, FontData, FontDefinitions, FontFamily, Frame, Layout, Pos2, Rect,
+    RichText, Rounding, Sense, Shape, Stroke, Vec2, ViewportCommand,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use i18n::{
     boost_label, boost_short, cooling_label, cooling_short, overlay_label, profile_texts,
-    sched_label, t, Lang,
+    sched_label,
 };
 use logger::ThermalLogger;
 use monitor::{CoreKind, CoreTelemetry, HardwareHeader, RiskLevel, SystemMonitor, TelemetrySnapshot};
@@ -30,14 +31,31 @@ use power::{
     AppConfig, CustomPreset, PowerSettingsState, OVERLAY_BALANCED, OVERLAY_EFFICIENCY,
     OVERLAY_PERFORMANCE,
 };
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray::{hide_window_hwnd, poll_tray_events, restore_window_hwnd, TrayCommand, TrayController};
 
-fn app_dir() -> PathBuf {
-    std::env::current_exe()
+/// Resolve writable data directory for config.json and logs/.
+/// Uses executable folder for portable runs; falls back to %LOCALAPPDATA%\FanOptimizerForGalaxyBook
+/// when installed under read-only Program Files (All-Users install).
+fn data_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    // Check if exe_dir is writable (portable mode)
+    let probe = exe_dir.join(".write_probe.tmp");
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        return exe_dir;
+    }
+
+    // All-Users Program Files install -> per-user LocalAppData
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = PathBuf::from(local).join("FanOptimizerForGalaxyBook");
+        let _ = fs::create_dir_all(&dir);
+        return dir;
+    }
+    exe_dir
 }
 
 struct SharedPollSettings {
@@ -47,7 +65,6 @@ struct SharedPollSettings {
     gpu_paused_for_quiet: bool,
     boost_mode: u32,
     cooling_policy: u32,
-    lang: Lang,
 }
 
 enum BgEvent {
@@ -62,11 +79,10 @@ enum BgEvent {
     Tray(TrayCommand),
 }
 
-struct FanMonitorApp {
+struct FanOptimizerApp {
     config_path: PathBuf,
     log_dir: PathBuf,
     config: AppConfig,
-    lang: Lang,
     power_state: PowerSettingsState,
     hw: Option<HardwareHeader>,
     last_snap: Option<TelemetrySnapshot>,
@@ -95,17 +111,16 @@ struct FanMonitorApp {
     applying_power: bool,
 }
 
-impl FanMonitorApp {
+impl FanOptimizerApp {
     fn new(cc: &eframe::CreationContext<'_>, start_minimized: bool) -> Self {
-        install_korean_font(&cc.egui_ctx);
+        install_system_font(&cc.egui_ctx);
         apply_dark_theme(&cc.egui_ctx);
 
-        let base = app_dir();
+        let base = data_dir();
         let config_path = base.join("config.json");
         let log_dir = base.join("logs");
 
         let config = load_config(&config_path);
-        let lang = Lang::from_str_code(&config.language);
 
         // Sync Windows auto-start registry with config (default ON)
         let _ = set_windows_autostart(config.start_with_windows);
@@ -114,12 +129,12 @@ impl FanMonitorApp {
         logger.log_event(
             "APP",
             &format!(
-                "FanOptimizerForGalaxyBook started | profile={}",
+                "Fan Optimizer For Galaxy Book started | profile={}",
                 config.active_profile_id
             ),
         );
 
-        // Capture exact Win32 HWND directly from CreationContext (100% reliable!)
+        // Capture exact Win32 HWND directly from CreationContext
         let hwnd: isize = cc
             .window_handle()
             .ok()
@@ -129,11 +144,11 @@ impl FanMonitorApp {
             })
             .unwrap_or(0);
 
-        let tray = TrayController::new(&config.active_profile_id, lang).ok();
+        let tray = TrayController::new(&config.active_profile_id).ok();
 
         let (tx, rx) = mpsc::channel::<BgEvent>();
 
-        // Background thread 0: dedicated tray event listener (always active even when window is hidden!)
+        // Background thread 0: dedicated tray event listener (always active even when window is hidden)
         if let Some(ref tr_ctrl) = tray {
             let shared_ids = tr_ctrl.shared_ids();
             let tx_tr = tx.clone();
@@ -178,10 +193,9 @@ impl FanMonitorApp {
             gpu_paused_for_quiet: gpu_paused,
             boost_mode: 2,
             cooling_policy: 1,
-            lang,
         }));
 
-        // Background thread 1: initial powercfg read (non-blocking startup!)
+        // Background thread 1: initial powercfg read (non-blocking startup)
         {
             let tx_p = tx.clone();
             let ctx = cc.egui_ctx.clone();
@@ -204,7 +218,7 @@ impl FanMonitorApp {
                 thread::sleep(Duration::from_millis(250));
 
                 loop {
-                    let (interval, poll_gpu, gpu_iv, gpu_paused, boost, cool, cur_lang) = {
+                    let (interval, poll_gpu, gpu_iv, gpu_paused, boost, cool) = {
                         let g = shared.lock().unwrap();
                         (
                             g.poll_interval_ms,
@@ -213,10 +227,9 @@ impl FanMonitorApp {
                             g.gpu_paused_for_quiet,
                             g.boost_mode,
                             g.cooling_policy,
-                            g.lang,
                         )
                     };
-                    let snap = mon.collect(poll_gpu, gpu_iv, gpu_paused, boost, cool, cur_lang);
+                    let snap = mon.collect(poll_gpu, gpu_iv, gpu_paused, boost, cool);
                     if tx_m.send(BgEvent::Telemetry(snap)).is_err() {
                         break;
                     }
@@ -227,18 +240,13 @@ impl FanMonitorApp {
         }
 
         let custom_draft = config.custom_preset.clone();
-        let status_msg = t(
-            lang,
-            "준비 완료 — 경량 작업 시 '초저소음' 또는 '저소음' 모드를 선택하세요.",
-            "Ready — Select 'Ultra Quiet' or 'Quiet' mode for lightweight tasks.",
-        )
-        .to_string();
+        let status_msg =
+            "Ready — Select 'Ultra Quiet' or 'Quiet' mode for lightweight tasks.".to_string();
 
         Self {
             config_path,
             log_dir,
             config,
-            lang,
             power_state: PowerSettingsState::default(),
             hw: None,
             last_snap: None,
@@ -267,7 +275,6 @@ impl FanMonitorApp {
             g.gpu_paused_for_quiet = compute_gpu_paused(&self.config);
             g.boost_mode = self.power_state.boost_mode;
             g.cooling_policy = self.power_state.cooling_policy;
-            g.lang = self.lang;
         }
     }
 
@@ -280,11 +287,8 @@ impl FanMonitorApp {
         save_config(&self.config_path, &self.config);
         self.sync_poll_shared();
 
-        let (name, _, _) = profile_texts(&profile_id, self.lang);
-        self.status_msg = match self.lang {
-            Lang::Ko => format!("'{name}' 모드 적용 중..."),
-            Lang::En => format!("Applying '{name}' mode..."),
-        };
+        let (name, _, _) = profile_texts(&profile_id);
+        self.status_msg = format!("Applying '{name}' mode...");
         self.logger.log_event("MODE", &format!("Switch requested -> {profile_id}"));
 
         let tip = self.build_tray_tooltip();
@@ -294,16 +298,15 @@ impl FanMonitorApp {
             .map(|s| s.assessment.level == RiskLevel::High)
             .unwrap_or(false);
         if let Some(ref mut tr) = self.tray {
-            tr.rebuild_menu(&profile_id, self.lang);
+            tr.rebuild_menu(&profile_id);
             tr.update_visual(&profile_id, alert, &tip);
         }
 
         let tx = self.tx.clone();
         let custom = self.config.custom_preset.clone();
-        let lang = self.lang;
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let (ok, msg, new_state) = apply_profile_by_id(&profile_id, &custom, lang);
+            let (ok, msg, new_state) = apply_profile_by_id(&profile_id, &custom);
             let _ = tx.send(BgEvent::PowerApplied { ok, msg, new_state });
             ctx_c.request_repaint();
         });
@@ -314,63 +317,27 @@ impl FanMonitorApp {
             return;
         }
         let Some(orig) = self.config.original_snapshot.clone() else {
-            self.status_msg = t(
-                self.lang,
-                "저장된 원본 설정 백업이 없습니다.",
-                "No original settings backup found.",
-            )
-            .to_string();
+            self.status_msg = "No original settings backup found.".to_string();
             return;
         };
         self.applying_power = true;
         self.config.active_profile_id = "balanced".to_string();
         save_config(&self.config_path, &self.config);
-        self.logger.log_event("MODE", "Restore original Windows power backup requested");
-        self.status_msg = t(
-            self.lang,
-            "원래 Windows 전원 설정으로 복원 중...",
-            "Restoring original Windows power settings...",
-        )
-        .to_string();
+        self.logger
+            .log_event("MODE", "Restore original Windows power backup requested");
+        self.status_msg = "Restoring original Windows power settings...".to_string();
 
         let tx = self.tx.clone();
-        let lang = self.lang;
         let ctx_c = ctx.clone();
         thread::spawn(move || {
-            let (ok, msg, new_state) = restore_original_snapshot(&orig, lang);
+            let (ok, msg, new_state) = restore_original_snapshot(&orig);
             let _ = tx.send(BgEvent::PowerApplied { ok, msg, new_state });
             ctx_c.request_repaint();
         });
     }
 
-    fn set_language(&mut self, new_lang: Lang) {
-        if new_lang == self.lang {
-            return;
-        }
-        self.lang = new_lang;
-        self.config.language = new_lang.as_code().to_string();
-        save_config(&self.config_path, &self.config);
-        self.sync_poll_shared();
-        let tip = self.build_tray_tooltip();
-        let alert = self
-            .last_snap
-            .as_ref()
-            .map(|s| s.assessment.level == RiskLevel::High)
-            .unwrap_or(false);
-        if let Some(ref mut tr) = self.tray {
-            tr.rebuild_menu(&self.config.active_profile_id, self.lang);
-            tr.update_visual(&self.config.active_profile_id, alert, &tip);
-        }
-        self.status_msg = t(
-            self.lang,
-            "언어가 한국어로 변경되었습니다.",
-            "Language switched to English.",
-        )
-        .to_string();
-    }
-
     fn build_tray_tooltip(&self) -> String {
-        let (pname, _, _) = profile_texts(&self.config.active_profile_id, self.lang);
+        let (pname, _, _) = profile_texts(&self.config.active_profile_id);
         if let Some(ref s) = self.last_snap {
             let temp = s
                 .primary_temp_c
@@ -387,17 +354,17 @@ impl FanMonitorApp {
 
     fn custom_summary(&self) -> String {
         let p = &self.config.custom_preset;
-        let boost = boost_short(p.boost_mode, self.lang);
-        let cool = cooling_short(p.cooling_policy, self.lang);
+        let boost = boost_short(p.boost_mode);
+        let cool = cooling_short(p.cooling_policy);
         let freq = if p.max_freq_mhz == 0 {
-            t(self.lang, "무제한", "Unlimited").to_string()
+            "Unlimited".to_string()
         } else {
-            format!("{}MHz", p.max_freq_mhz)
+            format!("{:.1}G", p.max_freq_mhz as f32 / 1000.0)
         };
-        match self.lang {
-            Lang::Ko => format!("부스트 {boost} · {cool} · {}% · {freq} · EPP {}", p.max_cpu_pct, p.epp),
-            Lang::En => format!("Boost {boost} · {cool} · {}% · {freq} · EPP {}", p.max_cpu_pct, p.epp),
-        }
+        format!(
+            "Boost {boost} · {cool} · {}% · {freq} · EPP {}",
+            p.max_cpu_pct, p.epp
+        )
     }
 
     fn evaluate_auto_quiet(&mut self, snap: &TelemetrySnapshot, ctx: &egui::Context) {
@@ -438,7 +405,6 @@ impl FanMonitorApp {
     }
 
     fn process_events(&mut self, ctx: &egui::Context) {
-        // 1. Background telemetry / power events
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 BgEvent::HardwareHeader(hw) => {
@@ -491,7 +457,7 @@ impl FanMonitorApp {
                     );
                     self.status_msg = msg;
                     if let Some(ref mut tr) = self.tray {
-                        tr.rebuild_menu(&self.config.active_profile_id, self.lang);
+                        tr.rebuild_menu(&self.config.active_profile_id);
                     }
                 }
                 BgEvent::Tray(cmd) => match cmd {
@@ -507,13 +473,10 @@ impl FanMonitorApp {
                     TrayCommand::OpenLogs => {
                         open_folder_in_explorer(&self.log_dir);
                     }
-                    TrayCommand::ToggleLang => {
-                        self.set_language(self.lang.toggle());
-                    }
                     TrayCommand::Quit => {
                         self.force_quit = true;
                         self.logger
-                            .log_event("APP", "FanOptimizerForGalaxyBook exited from tray");
+                            .log_event("APP", "Fan Optimizer For Galaxy Book exited from tray");
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 },
@@ -522,7 +485,7 @@ impl FanMonitorApp {
     }
 }
 
-impl eframe::App for FanMonitorApp {
+impl eframe::App for FanOptimizerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.start_minimized_pending {
             self.start_minimized_pending = false;
@@ -536,7 +499,6 @@ impl eframe::App for FanMonitorApp {
         }
 
         self.process_events(ctx);
-        // Keep tray events responsive even when window is hidden
         ctx.request_repaint_after(Duration::from_millis(350));
 
         // Bottom Status Bar
@@ -554,7 +516,7 @@ impl eframe::App for FanMonitorApp {
                 );
             });
 
-        // Bottom Fixed Panel: Diagnostics + Auto-Quiet & Options (ALWAYS visible, never clipped!)
+        // Bottom Fixed Panel: Diagnostics + Auto-Quiet & Options
         let mut save_clicked = false;
         let mut restore_clicked = false;
         let mut logs_clicked = false;
@@ -576,26 +538,18 @@ impl eframe::App for FanMonitorApp {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(t(
-                                self.lang,
-                                "실시간 발열 · 팬소음 진단 및 권장 조치",
-                                "Live Thermal & Fan Noise Diagnostics",
-                            ))
-                            .strong()
-                            .size(12.5)
-                            .color(Color32::from_rgb(248, 250, 252)),
+                            RichText::new("Live Thermal & Fan Noise Diagnostics")
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(248, 250, 252)),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if let Some(ref s) = self.last_snap {
                                 if s.samsung_mode.supported {
-                                    let txt = match self.lang {
-                                        Lang::Ko => {
-                                            format!("Samsung Settings EC 모드: {}", s.samsung_mode.label)
-                                        }
-                                        Lang::En => {
-                                            format!("Samsung Settings EC Mode: {}", s.samsung_mode.label)
-                                        }
-                                    };
+                                    let txt = format!(
+                                        "Samsung Settings EC Mode: {}",
+                                        s.samsung_mode.label
+                                    );
                                     ui.label(
                                         RichText::new(txt)
                                             .size(12.0)
@@ -608,35 +562,21 @@ impl eframe::App for FanMonitorApp {
                     });
                     if let Some(ref s) = self.last_snap {
                         let a = &s.assessment;
-                        let line1 = format!(
-                            "{}{}",
-                            t(self.lang, "• 원인: ", "• Cause: "),
-                            a.reasons.join(" / ")
-                        );
-                        let line2 = format!(
-                            "{}{}",
-                            t(self.lang, "• 권장: ", "• Action: "),
-                            a.recommendations.join(" / ")
-                        );
                         ui.label(
-                            RichText::new(line1)
+                            RichText::new(format!("• Cause: {}", a.reasons.join(" / ")))
                                 .size(11.5)
                                 .color(Color32::from_rgb(203, 213, 225)),
                         );
                         ui.label(
-                            RichText::new(line2)
+                            RichText::new(format!("• Action: {}", a.recommendations.join(" / ")))
                                 .size(11.5)
                                 .color(Color32::from_rgb(203, 213, 225)),
                         );
                     } else {
                         ui.label(
-                            RichText::new(t(
-                                self.lang,
-                                "센서 데이터를 분석하고 있습니다...",
-                                "Analyzing live sensor data...",
-                            ))
-                            .size(11.5)
-                            .color(Color32::from_rgb(148, 163, 184)),
+                            RichText::new("Analyzing live sensor data...")
+                                .size(11.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
                         );
                     }
                 });
@@ -647,43 +587,34 @@ impl eframe::App for FanMonitorApp {
                 card_frame().show(ui, |ui| {
                     ui.set_width(ui.available_width());
 
-                    // Row 1: Auto-Quiet Rule + Save Options button on right
+                    // Row 1: Auto-Quiet Rule + Save Options button
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         ui.label(
-                            RichText::new(t(
-                                self.lang,
-                                "자동 저소음 & 옵션",
-                                "Auto-Quiet & Options",
-                            ))
-                            .strong()
-                            .size(12.5)
-                            .color(Color32::from_rgb(248, 250, 252)),
+                            RichText::new("Auto-Quiet & Options")
+                                .strong()
+                                .size(12.5)
+                                .color(Color32::from_rgb(248, 250, 252)),
                         );
-                        green_checkbox(
-                            ui,
-                            &mut self.config.auto_quiet_enabled,
-                            t(self.lang, "경량 작업 자동 저소음", "Auto-Quiet"),
-                        );
+                        green_checkbox(ui, &mut self.config.auto_quiet_enabled, "Auto-Quiet");
                         ui.add(
                             egui::DragValue::new(&mut self.config.auto_quiet_cpu_threshold)
                                 .range(5..=60)
-                                .suffix(t(self.lang, "% 이하", "% max")),
+                                .suffix("% max"),
                         );
                         ui.add(
                             egui::DragValue::new(&mut self.config.auto_quiet_hold_sec)
                                 .range(10..=300)
-                                .suffix(t(self.lang, "초 유지", "s hold")),
+                                .suffix("s hold"),
                         );
 
-                        let target_label =
-                            profile_texts(&self.config.auto_quiet_target_profile, self.lang).0;
+                        let target_label = profile_texts(&self.config.auto_quiet_target_profile).0;
                         egui::ComboBox::from_id_salt("auto_target_combo")
-                            .width(136.0)
+                            .width(142.0)
                             .selected_text(target_label)
                             .show_ui(ui, |ui| {
                                 for pid in ["ultra_quiet", "quiet", "custom"] {
-                                    let lbl = profile_texts(pid, self.lang).0;
+                                    let lbl = profile_texts(pid).0;
                                     ui.selectable_value(
                                         &mut self.config.auto_quiet_target_profile,
                                         pid.to_string(),
@@ -694,9 +625,7 @@ impl eframe::App for FanMonitorApp {
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let save_btn = egui::Button::new(
-                                RichText::new(t(self.lang, "옵션 저장", "Save Options"))
-                                    .strong()
-                                    .color(Color32::WHITE),
+                                RichText::new("Save Options").strong().color(Color32::WHITE),
                             )
                             .fill(Color32::from_rgb(37, 99, 235))
                             .rounding(Rounding::same(6.0));
@@ -708,19 +637,13 @@ impl eframe::App for FanMonitorApp {
 
                     ui.add_space(5.0);
 
-                    // Row 2: Compact Logging, Alerts, dGPU, Tray, Auto-Start + Logs & Restore buttons on right
+                    // Row 2: Logging, Alerts, dGPU, Tray, Auto-Start + Logs & Restore buttons
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        green_checkbox(
-                            ui,
-                            &mut self.config.enable_logging,
-                            t(self.lang, "로깅", "Logging"),
-                        )
-                        .on_hover_text(t(
-                            self.lang,
-                            "logs 폴더에 일별 온도·CPU·상위 프로세스 CSV와 비정상 이벤트를 자동 기록합니다 (14일 보관).",
-                            "Records daily CSV telemetry and abnormal fan/thermal events in logs/ (14-day retention).",
-                        ));
+                        green_checkbox(ui, &mut self.config.enable_logging, "Logging")
+                            .on_hover_text(
+                                "Records daily CSV telemetry and abnormal fan/thermal events in logs/ (14-day retention).",
+                            );
 
                         let cnt = self.logger.anomaly_count_today;
                         let cnt_col = if cnt > 0 {
@@ -728,43 +651,28 @@ impl eframe::App for FanMonitorApp {
                         } else {
                             Color32::from_rgb(100, 116, 139)
                         };
-                        let cnt_txt = match self.lang {
-                            Lang::Ko => format!("이상: {cnt}건"),
-                            Lang::En => format!("Alerts: {cnt}"),
-                        };
-                        ui.label(RichText::new(cnt_txt).size(12.0).strong().color(cnt_col));
-
-                        green_checkbox(
-                            ui,
-                            &mut self.config.enable_gpu_polling,
-                            t(self.lang, "dGPU 조회", "dGPU Poll"),
-                        )
-                        .on_hover_text(t(
-                            self.lang,
-                            "끄기 권장: 꺼두면 외장 GPU(RTX 5070) 절전(RTD3)을 방해하지 않아 팬이 더 조용합니다.",
-                            "OFF recommended: avoids waking the discrete GPU from RTD3 sleep.",
-                        ));
-
-                        green_checkbox(
-                            ui,
-                            &mut self.config.minimize_to_tray,
-                            t(self.lang, "트레이 최소화", "Tray on Close"),
+                        ui.label(
+                            RichText::new(format!("Alerts: {cnt}"))
+                                .size(12.0)
+                                .strong()
+                                .color(cnt_col),
                         );
 
-                        green_checkbox(
-                            ui,
-                            &mut self.config.start_with_windows,
-                            t(self.lang, "시작 시 자동 실행", "Auto-Start"),
-                        )
-                        .on_hover_text(t(
-                            self.lang,
-                            "Windows 로그인 시 Fan Optimizer For Galaxy Book을 시스템 트레이로 자동 실행합니다.",
-                            "Automatically launches Fan Optimizer For Galaxy Book minimized to the system tray on Windows login.",
-                        ));
+                        green_checkbox(ui, &mut self.config.enable_gpu_polling, "dGPU Poll")
+                            .on_hover_text(
+                                "OFF recommended: avoids waking the discrete GPU from RTD3 sleep.",
+                            );
+
+                        green_checkbox(ui, &mut self.config.minimize_to_tray, "Tray on Close");
+
+                        green_checkbox(ui, &mut self.config.start_with_windows, "Auto-Start")
+                            .on_hover_text(
+                                "Automatically launches Fan Optimizer For Galaxy Book minimized to the system tray on Windows login.",
+                            );
 
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let restore_btn = egui::Button::new(
-                                RichText::new(t(self.lang, "원래 설정 복원", "Restore Backup"))
+                                RichText::new("Restore Backup")
                                     .strong()
                                     .color(Color32::from_rgb(254, 202, 202)),
                             )
@@ -775,7 +683,7 @@ impl eframe::App for FanMonitorApp {
                                 restore_clicked = true;
                             }
 
-                            if ui.button(t(self.lang, "로그 폴더", "Logs")).clicked() {
+                            if ui.button("Logs").clicked() {
                                 logs_clicked = true;
                             }
                         });
@@ -800,33 +708,20 @@ impl eframe::App for FanMonitorApp {
                 ),
             );
             self.status_msg = if ok_auto {
-                t(
-                    self.lang,
-                    "자동화 및 모니터링 옵션을 저장했습니다.",
-                    "Saved automation and monitoring options.",
-                )
-                .to_string()
+                "Saved automation and monitoring options.".to_string()
             } else {
-                t(
-                    self.lang,
-                    "옵션 저장됨 (자동 실행 레지스트리 갱신 실패).",
-                    "Options saved (failed to update startup registry).",
-                )
-                .to_string()
+                "Options saved (failed to update startup registry).".to_string()
             };
         }
         if logs_clicked {
             open_folder_in_explorer(&self.log_dir);
-            self.status_msg = match self.lang {
-                Lang::Ko => format!("로그 폴더를 열었습니다: {}", self.log_dir.display()),
-                Lang::En => format!("Opened log folder: {}", self.log_dir.display()),
-            };
+            self.status_msg = format!("Opened log folder: {}", self.log_dir.display());
         }
         if restore_clicked {
             self.restore_original(ctx);
         }
 
-        // Main Central Panel: Header + 5 Mode Cards + 4 KPI Cards + Auto-Sized Chart & Core Grid
+        // Main Central Panel: Header + 5 Mode Cards + 4 KPI Cards + Auto-Sized Chart & Core Panel
         egui::CentralPanel::default()
             .frame(
                 Frame::none()
@@ -839,17 +734,13 @@ impl eframe::App for FanMonitorApp {
                     }),
             )
             .show(ctx, |ui| {
-                // ----------------------------------------------------------
                 // Header Bar
-                // ----------------------------------------------------------
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(t(
-                                self.lang,
-                                "Fan Optimizer For Galaxy Book — 저소음 · 발열 제어 대시보드",
+                            RichText::new(
                                 "Fan Optimizer For Galaxy Book — Quiet & Thermal Control Dashboard",
-                            ))
+                            )
                             .size(18.0)
                             .strong()
                             .color(Color32::from_rgb(248, 250, 252)),
@@ -857,49 +748,33 @@ impl eframe::App for FanMonitorApp {
                         let hw_line = if let Some(ref hw) = self.hw {
                             format!(
                                 "{} {}  |  {} ({}T)  |  RAM {:.0} GB",
-                                hw.manufacturer, hw.model, hw.cpu_name, hw.logical_cores, hw.ram_total_gb
+                                hw.manufacturer,
+                                hw.model,
+                                hw.cpu_name,
+                                hw.logical_cores,
+                                hw.ram_total_gb
                             )
                         } else {
-                            t(self.lang, "하드웨어 스펙 분석 중...", "Analyzing hardware specs...").to_string()
+                            "Analyzing hardware specs...".to_string()
                         };
-                        ui.label(RichText::new(hw_line).size(11.5).color(Color32::from_rgb(148, 163, 184)));
+                        ui.label(
+                            RichText::new(hw_line)
+                                .size(11.5)
+                                .color(Color32::from_rgb(148, 163, 184)),
+                        );
                     });
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Language dropdown
-                        let mut selected_lang = self.lang;
-                        egui::ComboBox::from_id_salt("lang_combo")
-                            .width(86.0)
-                            .selected_text(selected_lang.label())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(&mut selected_lang, Lang::Ko, "한국어");
-                                ui.selectable_value(&mut selected_lang, Lang::En, "English");
-                            });
-                        if selected_lang != self.lang {
-                            self.set_language(selected_lang);
-                        }
-
-                        // Samsung Settings button
                         if self.hw.as_ref().map(|h| h.has_samsung).unwrap_or(true) {
-                            if ui
-                                .button(t(
-                                    self.lang,
-                                    "Samsung Settings 열기 (Fn+F11)",
-                                    "Open Samsung Settings (Fn+F11)",
-                                ))
-                                .clicked()
-                            {
-                                self.status_msg = open_samsung_settings(self.lang);
+                            if ui.button("Open Samsung Settings (Fn+F11)").clicked() {
+                                self.status_msg = open_samsung_settings();
                             }
                         }
 
                         // Risk Pill
                         let (pill_text, fg, bg, bd) = if let Some(ref s) = self.last_snap {
                             let a = &s.assessment;
-                            let txt = match self.lang {
-                                Lang::Ko => format!("● {} ({}점)", a.headline, a.score),
-                                Lang::En => format!("● {} ({}/100)", a.headline, a.score),
-                            };
+                            let txt = format!("● {} ({}/100)", a.headline, a.score);
                             match a.level {
                                 RiskLevel::Quiet => (
                                     txt,
@@ -922,7 +797,7 @@ impl eframe::App for FanMonitorApp {
                             }
                         } else {
                             (
-                                t(self.lang, "● 상태 분석 중", "● Analyzing...").to_string(),
+                                "● Analyzing...".to_string(),
                                 Color32::from_rgb(203, 213, 225),
                                 Color32::from_rgb(30, 41, 59),
                                 Color32::from_rgb(51, 65, 85),
@@ -941,9 +816,7 @@ impl eframe::App for FanMonitorApp {
 
                 ui.add_space(10.0);
 
-                // ----------------------------------------------------------
                 // 1. 5 Mode Cards Row (4 Presets + Custom Mode with ⚙ Edit)
-                // ----------------------------------------------------------
                 let mut clicked_profile: Option<String> = None;
                 let mut open_custom_edit = false;
 
@@ -958,7 +831,7 @@ impl eframe::App for FanMonitorApp {
                 ui.columns(5, |cols| {
                     for (idx, (pid, accent)) in mode_defs.iter().enumerate() {
                         let active = self.config.active_profile_id == *pid;
-                        let (title, sub, base_desc) = profile_texts(pid, self.lang);
+                        let (title, sub, base_desc) = profile_texts(pid);
                         let desc = if *pid == "custom" {
                             self.custom_summary()
                         } else {
@@ -995,7 +868,7 @@ impl eframe::App for FanMonitorApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if *pid == "custom" {
                                             let edit_btn = egui::Button::new(
-                                                RichText::new(t(self.lang, "⚙ 설정", "⚙ Edit"))
+                                                RichText::new("⚙ Edit")
                                                     .size(11.0)
                                                     .strong()
                                                     .color(*accent),
@@ -1013,7 +886,7 @@ impl eframe::App for FanMonitorApp {
                                         }
                                         if active {
                                             ui.label(
-                                                RichText::new(t(self.lang, "적용 중", "Active"))
+                                                RichText::new("Active")
                                                     .size(10.5)
                                                     .strong()
                                                     .color(*accent),
@@ -1055,9 +928,7 @@ impl eframe::App for FanMonitorApp {
 
                 ui.add_space(10.0);
 
-                // ----------------------------------------------------------
                 // 2. 4 KPI Metric Cards Row
-                // ----------------------------------------------------------
                 ui.columns(4, |cols| {
                     // Card 1: Temperature
                     let (t_val, t_sub, t_col) = if let Some(ref s) = self.last_snap {
@@ -1079,20 +950,14 @@ impl eframe::App for FanMonitorApp {
                         } else {
                             (
                                 "--".into(),
-                                t(self.lang, "ACPI 온도 센서 응답 없음", "No ACPI thermal sensor").into(),
+                                "No ACPI thermal sensor".into(),
                                 Color32::from_rgb(148, 163, 184),
                             )
                         }
                     } else {
                         ("--".into(), "...".into(), Color32::from_rgb(249, 115, 22))
                     };
-                    draw_kpi_card(
-                        &mut cols[0],
-                        t(self.lang, "시스템 온도 (ACPI)", "System Temp (ACPI)"),
-                        &t_val,
-                        &t_sub,
-                        t_col,
-                    );
+                    draw_kpi_card(&mut cols[0], "System Temp (ACPI)", &t_val, &t_sub, t_col);
 
                     // Card 2: CPU & RAM
                     let (c_val, c_sub, c_col) = if let Some(ref s) = self.last_snap {
@@ -1104,60 +969,37 @@ impl eframe::App for FanMonitorApp {
                             Color32::from_rgb(56, 189, 248)
                         };
                         let ghz = s.cpu_freq_mhz as f32 / 1000.0;
-                        let sub = match self.lang {
-                            Lang::Ko => format!(
-                                "현재 클럭: {ghz:.2} GHz  |  RAM: {:.1}/{:.0} GB ({:.0}%)",
-                                s.ram_used_gb, s.ram_total_gb, s.ram_pct
-                            ),
-                            Lang::En => format!(
-                                "Clock: {ghz:.2} GHz  |  RAM: {:.1}/{:.0} GB ({:.0}%)",
-                                s.ram_used_gb, s.ram_total_gb, s.ram_pct
-                            ),
-                        };
+                        let sub = format!(
+                            "Clock: {ghz:.2} GHz  |  RAM: {:.1}/{:.0} GB ({:.0}%)",
+                            s.ram_used_gb, s.ram_total_gb, s.ram_pct
+                        );
                         (format!("{:.1}%", s.cpu_pct), sub, c)
                     } else {
                         ("--".into(), "...".into(), Color32::from_rgb(56, 189, 248))
                     };
-                    draw_kpi_card(
-                        &mut cols[1],
-                        t(self.lang, "CPU 부하 / 클럭", "CPU Load / Clock"),
-                        &c_val,
-                        &c_sub,
-                        c_col,
-                    );
+                    draw_kpi_card(&mut cols[1], "CPU Load / Clock", &c_val, &c_sub, c_col);
 
                     // Card 3: Power / Boost / Cooling
-                    let b_txt = boost_short(self.power_state.boost_mode, self.lang);
-                    let cool_txt = cooling_short(self.power_state.cooling_policy, self.lang);
+                    let b_txt = boost_short(self.power_state.boost_mode);
+                    let cool_txt = cooling_short(self.power_state.cooling_policy);
                     let freq_lim = if self.power_state.max_freq_mhz == 0 {
-                        t(self.lang, "무제한", "Unlimited").to_string()
+                        "Unlimited".to_string()
                     } else {
-                        format!("{}MHz", self.power_state.max_freq_mhz)
+                        format!("{:.1}G", self.power_state.max_freq_mhz as f32 / 1000.0)
                     };
                     let p_col = if self.power_state.boost_mode == 0 && self.power_state.cooling_policy == 0 {
                         Color32::from_rgb(34, 197, 94)
                     } else {
                         Color32::from_rgb(245, 158, 11)
                     };
-                    let p_val = match self.lang {
-                        Lang::Ko => format!("부스트: {b_txt}"),
-                        Lang::En => format!("Boost: {b_txt}"),
-                    };
-                    let p_sub = match self.lang {
-                        Lang::Ko => format!(
-                            "냉각: {cool_txt}  |  상한: {}% / {freq_lim}  |  EPP: {}",
-                            self.power_state.max_cpu_pct, self.power_state.epp
-                        ),
-                        Lang::En => format!(
+                    draw_kpi_card(
+                        &mut cols[2],
+                        "Power · Boost · Cooling",
+                        &format!("Boost: {b_txt}"),
+                        &format!(
                             "Cooling: {cool_txt}  |  Cap: {}% / {freq_lim}  |  EPP: {}",
                             self.power_state.max_cpu_pct, self.power_state.epp
                         ),
-                    };
-                    draw_kpi_card(
-                        &mut cols[2],
-                        t(self.lang, "전원 · 터보 · 냉각", "Power · Boost · Cooling"),
-                        &p_val,
-                        &p_sub,
                         p_col,
                     );
 
@@ -1165,30 +1007,16 @@ impl eframe::App for FanMonitorApp {
                     let (g_val, g_sub, g_col) = if let Some(ref s) = self.last_snap {
                         let bat = match (s.battery_pct, s.ac_plugged) {
                             (Some(pct), Some(ac)) => {
-                                let pwr = if ac {
-                                    t(self.lang, "AC 전원 연결", "AC Plugged")
-                                } else {
-                                    t(self.lang, "배터리 사용", "On Battery")
-                                };
-                                match self.lang {
-                                    Lang::Ko => format!("배터리 {pct}% ({pwr})"),
-                                    Lang::En => format!("Battery {pct}% ({pwr})"),
-                                }
+                                let pwr = if ac { "AC Plugged" } else { "On Battery" };
+                                format!("Battery {pct}% ({pwr})")
                             }
-                            _ => t(self.lang, "전원 정보 없음", "No battery info").to_string(),
+                            _ => "No battery info".to_string(),
                         };
 
                         if s.gpu.paused_for_quiet {
                             (
-                                t(self.lang, "절전 보호 중", "Sleep Protected").to_string(),
-                                format!(
-                                    "{}\n{bat}",
-                                    t(
-                                        self.lang,
-                                        "dGPU 폴링 일시정지됨 (RTD3 유지)",
-                                        "dGPU polling paused (RTD3 preserved)"
-                                    )
-                                ),
+                                "Sleep Protected".to_string(),
+                                format!("dGPU polling paused (RTD3 preserved)\n{bat}"),
                                 Color32::from_rgb(34, 197, 94),
                             )
                         } else if s.gpu.available {
@@ -1201,35 +1029,26 @@ impl eframe::App for FanMonitorApp {
                             )
                         } else {
                             (
-                                t(self.lang, "절전 대기", "Standby").to_string(),
-                                format!(
-                                    "{}\n{bat}",
-                                    t(self.lang, "dGPU 수동 조회 모드", "Manual dGPU query mode")
-                                ),
+                                "Standby".to_string(),
+                                format!("Manual dGPU query mode\n{bat}"),
                                 Color32::from_rgb(148, 163, 184),
                             )
                         }
                     } else {
                         ("--".into(), "...".into(), Color32::from_rgb(167, 139, 250))
                     };
-                    draw_kpi_card(
-                        &mut cols[3],
-                        t(self.lang, "외장 GPU / 배터리", "dGPU / Battery"),
-                        &g_val,
-                        &g_sub,
-                        g_col,
-                    );
+                    draw_kpi_card(&mut cols[3], "dGPU / Battery", &g_val, &g_sub, g_col);
                 });
 
                 ui.add_space(10.0);
 
-                // ----------------------------------------------------------
                 // 3. Live Sparkline Chart (~43%) + Expanded Per-Core Load & Clock Panel (~57%)
-                // ----------------------------------------------------------
                 let total_w = ui.available_width();
                 let mid_h = ui.available_height().max(210.0);
                 let gap = 10.0_f32;
-                let core_outer_w = (total_w * 0.57).clamp(540.0, 780.0).min((total_w - 280.0).max(400.0));
+                let core_outer_w = (total_w * 0.57)
+                    .clamp(540.0, 780.0)
+                    .min((total_w - 280.0).max(400.0));
                 let chart_outer_w = (total_w - core_outer_w - gap).max(260.0);
 
                 ui.allocate_ui_with_layout(
@@ -1238,7 +1057,6 @@ impl eframe::App for FanMonitorApp {
                     |ui| {
                         ui.spacing_mut().item_spacing.x = gap;
 
-                        // Left: Live Sparkline Chart Card (vertical layout inside!)
                         ui.allocate_ui_with_layout(
                             Vec2::new(chart_outer_w, mid_h),
                             Layout::top_down(Align::Min),
@@ -1251,14 +1069,12 @@ impl eframe::App for FanMonitorApp {
                                             ui,
                                             &self.temp_history,
                                             &self.cpu_history,
-                                            self.lang,
                                         );
                                     });
                                 });
                             },
                         );
 
-                        // Right: Expanded Per-Core Live Load & Unified-Scale Clock Card
                         ui.allocate_ui_with_layout(
                             Vec2::new(core_outer_w, mid_h),
                             Layout::top_down(Align::Min),
@@ -1271,9 +1087,9 @@ impl eframe::App for FanMonitorApp {
                                             if let Some(ref s) = self.last_snap {
                                                 (s.cores.as_slice(), s.global_clock_scale_mhz)
                                             } else {
-                                                (&[], 2200)
+                                                (&[], 4900)
                                             };
-                                        draw_core_detail_panel(ui, cores, scale_mhz, self.lang);
+                                        draw_core_detail_panel(ui, cores, scale_mhz);
                                     });
                                 });
                             },
@@ -1282,141 +1098,129 @@ impl eframe::App for FanMonitorApp {
                 );
             });
 
-        // ----------------------------------------------------------
         // Custom Mode Preset Modal Window
-        // ----------------------------------------------------------
         if self.show_custom_dialog {
             let mut open = self.show_custom_dialog;
             let mut action_save_apply = false;
             let mut action_save_only = false;
             let mut action_cancel = false;
 
-            egui::Window::new(t(
-                self.lang,
-                "사용자 지정 프리셋 (Custom Mode) 설정",
-                "Configure Custom Mode Preset",
-            ))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .min_width(440.0)
-            .show(ctx, |ui| {
-                egui::Grid::new("custom_preset_grid")
-                    .num_columns(2)
-                    .spacing([12.0, 10.0])
-                    .show(ui, |ui| {
-                        ui.label(t(self.lang, "Windows 11 전원 모드:", "Windows 11 Power Mode:"));
-                        egui::ComboBox::from_id_salt("c_overlay")
-                            .width(230.0)
-                            .selected_text(overlay_label(&self.custom_draft.overlay_guid, self.lang))
-                            .show_ui(ui, |ui| {
-                                for g in [OVERLAY_EFFICIENCY, OVERLAY_BALANCED, OVERLAY_PERFORMANCE] {
-                                    ui.selectable_value(
-                                        &mut self.custom_draft.overlay_guid,
-                                        g.to_string(),
-                                        overlay_label(g, self.lang),
-                                    );
-                                }
-                            });
-                        ui.end_row();
+            egui::Window::new("Configure Custom Mode Preset")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .min_width(440.0)
+                .show(ctx, |ui| {
+                    egui::Grid::new("custom_preset_grid")
+                        .num_columns(2)
+                        .spacing([12.0, 10.0])
+                        .show(ui, |ui| {
+                            ui.label("Windows 11 Power Mode:");
+                            egui::ComboBox::from_id_salt("c_overlay")
+                                .width(230.0)
+                                .selected_text(overlay_label(&self.custom_draft.overlay_guid))
+                                .show_ui(ui, |ui| {
+                                    for g in [OVERLAY_EFFICIENCY, OVERLAY_BALANCED, OVERLAY_PERFORMANCE] {
+                                        ui.selectable_value(
+                                            &mut self.custom_draft.overlay_guid,
+                                            g.to_string(),
+                                            overlay_label(g),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "CPU 터보 부스트:", "CPU Turbo Boost:"));
-                        egui::ComboBox::from_id_salt("c_boost")
-                            .width(230.0)
-                            .selected_text(boost_label(self.custom_draft.boost_mode, self.lang))
-                            .show_ui(ui, |ui| {
-                                for c in 0..=6 {
-                                    ui.selectable_value(
-                                        &mut self.custom_draft.boost_mode,
-                                        c,
-                                        boost_label(c, self.lang),
-                                    );
-                                }
-                            });
-                        ui.end_row();
+                            ui.label("CPU Turbo Boost:");
+                            egui::ComboBox::from_id_salt("c_boost")
+                                .width(230.0)
+                                .selected_text(boost_label(self.custom_draft.boost_mode))
+                                .show_ui(ui, |ui| {
+                                    for c in 0..=6 {
+                                        ui.selectable_value(
+                                            &mut self.custom_draft.boost_mode,
+                                            c,
+                                            boost_label(c),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "시스템 냉각 정책:", "System Cooling Policy:"));
-                        egui::ComboBox::from_id_salt("c_cool")
-                            .width(230.0)
-                            .selected_text(cooling_label(self.custom_draft.cooling_policy, self.lang))
-                            .show_ui(ui, |ui| {
-                                for c in [0, 1] {
-                                    ui.selectable_value(
-                                        &mut self.custom_draft.cooling_policy,
-                                        c,
-                                        cooling_label(c, self.lang),
-                                    );
-                                }
-                            });
-                        ui.end_row();
+                            ui.label("System Cooling Policy:");
+                            egui::ComboBox::from_id_salt("c_cool")
+                                .width(230.0)
+                                .selected_text(cooling_label(self.custom_draft.cooling_policy))
+                                .show_ui(ui, |ui| {
+                                    for c in [0, 1] {
+                                        ui.selectable_value(
+                                            &mut self.custom_draft.cooling_policy,
+                                            c,
+                                            cooling_label(c),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "하이브리드 코어 정책:", "Hybrid Core Policy:"));
-                        egui::ComboBox::from_id_salt("c_sched")
-                            .width(230.0)
-                            .selected_text(sched_label(self.custom_draft.sched_policy, self.lang))
-                            .show_ui(ui, |ui| {
-                                for c in 0..=5 {
-                                    ui.selectable_value(
-                                        &mut self.custom_draft.sched_policy,
-                                        c,
-                                        sched_label(c, self.lang),
-                                    );
-                                }
-                            });
-                        ui.end_row();
+                            ui.label("Hybrid Core Policy:");
+                            egui::ComboBox::from_id_salt("c_sched")
+                                .width(230.0)
+                                .selected_text(sched_label(self.custom_draft.sched_policy))
+                                .show_ui(ui, |ui| {
+                                    for c in 0..=5 {
+                                        ui.selectable_value(
+                                            &mut self.custom_draft.sched_policy,
+                                            c,
+                                            sched_label(c),
+                                        );
+                                    }
+                                });
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "최대 프로세서 상태 (%):", "Max Processor State (%):"));
-                        ui.add(egui::Slider::new(&mut self.custom_draft.max_cpu_pct, 35..=100).suffix("%"));
-                        ui.end_row();
+                            ui.label("Max Processor State (%):");
+                            ui.add(egui::Slider::new(&mut self.custom_draft.max_cpu_pct, 35..=100).suffix("%"));
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "최대 클럭 제한 (0=무제한):", "Max Freq Cap (0=Unlimited):"));
-                        ui.add(
-                            egui::Slider::new(&mut self.custom_draft.max_freq_mhz, 0..=4000)
-                                .step_by(100.0)
-                                .suffix(" MHz"),
-                        );
-                        ui.end_row();
+                            ui.label("Max Freq Cap (0=Unlimited):");
+                            ui.add(
+                                egui::Slider::new(&mut self.custom_draft.max_freq_mhz, 0..=4000)
+                                    .step_by(100.0)
+                                    .suffix(" MHz"),
+                            );
+                            ui.end_row();
 
-                        ui.label(t(self.lang, "Intel HWP EPP (높을수록 저발열):", "Intel HWP EPP (Higher=Cooler):"));
-                        ui.add(egui::Slider::new(&mut self.custom_draft.epp, 0..=100));
-                        ui.end_row();
-                    });
+                            ui.label("Intel HWP EPP (Higher=Cooler):");
+                            ui.add(egui::Slider::new(&mut self.custom_draft.epp, 0..=100));
+                            ui.end_row();
+                        });
 
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    green_checkbox(
-                        ui,
-                        &mut self.custom_draft.pause_gpu_polling,
-                        t(
-                            self.lang,
-                            "이 모드에서 외장 GPU(dGPU) 주기 조회 일시정지 (절전 보호)",
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        green_checkbox(
+                            ui,
+                            &mut self.custom_draft.pause_gpu_polling,
                             "Pause periodic dGPU polling in this mode (RTD3 sleep guard)",
-                        ),
-                    );
-                });
+                        );
+                    });
 
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    let b1 = egui::Button::new(
-                        RichText::new(t(self.lang, "저장 및 즉시 적용", "Save & Apply Now"))
-                            .strong()
-                            .color(Color32::WHITE),
-                    )
-                    .fill(Color32::from_rgb(37, 99, 235));
-                    if ui.add(b1).clicked() {
-                        action_save_apply = true;
-                    }
-                    if ui.button(t(self.lang, "프리셋만 저장", "Save Preset Only")).clicked() {
-                        action_save_only = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(t(self.lang, "취소", "Cancel")).clicked() {
-                            action_cancel = true;
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let b1 = egui::Button::new(
+                            RichText::new("Save & Apply Now").strong().color(Color32::WHITE),
+                        )
+                        .fill(Color32::from_rgb(37, 99, 235));
+                        if ui.add(b1).clicked() {
+                            action_save_apply = true;
                         }
+                        if ui.button("Save Preset Only").clicked() {
+                            action_save_only = true;
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.button("Cancel").clicked() {
+                                action_cancel = true;
+                            }
+                        });
                     });
                 });
-            });
 
             if action_save_apply || action_save_only {
                 if self.custom_draft.max_freq_mhz < 800 {
@@ -1425,17 +1229,13 @@ impl eframe::App for FanMonitorApp {
                 self.custom_draft.epp_pcore = self.custom_draft.epp.saturating_sub(5);
                 self.config.custom_preset = self.custom_draft.clone();
                 save_config(&self.config_path, &self.config);
-                self.logger.log_event("CUSTOM_PRESET", &format!("{:?}", self.config.custom_preset));
+                self.logger
+                    .log_event("CUSTOM_PRESET", &format!("{:?}", self.config.custom_preset));
                 self.show_custom_dialog = false;
                 if action_save_apply {
                     self.select_profile("custom".to_string(), ctx);
                 } else {
-                    self.status_msg = t(
-                        self.lang,
-                        "사용자 지정 프리셋이 저장되었습니다.",
-                        "Custom Mode preset saved.",
-                    )
-                    .to_string();
+                    self.status_msg = "Custom Mode preset saved.".to_string();
                 }
             } else if action_cancel || !open {
                 self.show_custom_dialog = false;
@@ -1467,13 +1267,21 @@ fn draw_kpi_card(ui: &mut egui::Ui, title: &str, value: &str, subtitle: &str, ac
     card_frame().show(ui, |ui| {
         ui.set_min_height(78.0);
         ui.set_width(ui.available_width());
-        ui.label(RichText::new(title).size(11.5).strong().color(Color32::from_rgb(148, 163, 184)));
+        ui.label(
+            RichText::new(title)
+                .size(11.5)
+                .strong()
+                .color(Color32::from_rgb(148, 163, 184)),
+        );
         ui.label(RichText::new(value).size(20.0).strong().color(accent));
-        ui.label(RichText::new(subtitle).size(11.0).color(Color32::from_rgb(203, 213, 225)));
+        ui.label(
+            RichText::new(subtitle)
+                .size(11.0)
+                .color(Color32::from_rgb(203, 213, 225)),
+        );
     });
 }
 
-/// Inline green rounded checkbox with crisp white checkmark (does NOT steal row width!).
 fn green_checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::click());
     let lbl_resp = ui.add(
@@ -1517,27 +1325,28 @@ fn draw_sparkline_chart(
     ui: &mut egui::Ui,
     temps: &VecDeque<Option<f32>>,
     cpus: &VecDeque<f32>,
-    lang: Lang,
 ) {
     let last_t = temps.back().and_then(|v| *v);
     let last_c = cpus.back().copied().unwrap_or(0.0);
     let t_str = last_t.map(|v| format!("{v:.1}°C")).unwrap_or_else(|| "--".into());
 
     ui.horizontal(|ui| {
-        let l1 = match lang {
-            Lang::Ko => format!("● 시스템 온도: {t_str}"),
-            Lang::En => format!("● System Temp: {t_str}"),
-        };
-        let l2 = match lang {
-            Lang::Ko => format!("● CPU 사용률: {last_c:.1}%"),
-            Lang::En => format!("● CPU Usage: {last_c:.1}%"),
-        };
-        ui.label(RichText::new(l1).strong().size(12.0).color(Color32::from_rgb(249, 115, 22)));
+        ui.label(
+            RichText::new(format!("● System Temp: {t_str}"))
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(249, 115, 22)),
+        );
         ui.add_space(12.0);
-        ui.label(RichText::new(l2).strong().size(12.0).color(Color32::from_rgb(56, 189, 248)));
+        ui.label(
+            RichText::new(format!("● CPU Usage: {last_c:.1}%"))
+                .strong()
+                .size(12.0)
+                .color(Color32::from_rgb(56, 189, 248)),
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
-                RichText::new(t(lang, "최근 3분 추이 (0~100)", "Last 3 min trend (0~100)"))
+                RichText::new("Last 3 min trend (0~100)")
                     .size(11.0)
                     .color(Color32::from_rgb(100, 116, 139)),
             );
@@ -1558,7 +1367,6 @@ fn draw_sparkline_chart(
         Pos2::new(rect.right() - 10.0, rect.bottom() - 10.0),
     );
 
-    // Horizontal grid lines
     for v in [0, 25, 50, 75, 100] {
         let y = plot.bottom() - (v as f32 / 100.0) * plot.height();
         painter.line_segment(
@@ -1578,7 +1386,7 @@ fn draw_sparkline_chart(
         painter.text(
             plot.center(),
             egui::Align2::CENTER_CENTER,
-            t(lang, "센서 데이터 수집 중...", "Collecting sensor telemetry..."),
+            "Collecting sensor telemetry...",
             egui::FontId::proportional(12.0),
             Color32::from_rgb(100, 116, 139),
         );
@@ -1588,7 +1396,6 @@ fn draw_sparkline_chart(
     let max_pts = 90usize;
     let step = plot.width() / (max_pts - 1) as f32;
 
-    // CPU line
     let cpu_pts: Vec<Pos2> = cpus
         .iter()
         .enumerate()
@@ -1603,7 +1410,6 @@ fn draw_sparkline_chart(
         Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
     ));
 
-    // Temp line
     if temps.iter().any(|t| t.is_some()) {
         let temp_pts: Vec<Pos2> = temps
             .iter()
@@ -1622,18 +1428,12 @@ fn draw_sparkline_chart(
     }
 }
 
-fn draw_core_detail_panel(
-    ui: &mut egui::Ui,
-    cores: &[CoreTelemetry],
-    scale_mhz: u32,
-    lang: Lang,
-) {
+fn draw_core_detail_panel(ui: &mut egui::Ui, cores: &[CoreTelemetry], scale_mhz: u32) {
     let count = cores.len();
     let p_cnt = cores.iter().filter(|c| c.kind == CoreKind::P).count();
     let e_cnt = cores.iter().filter(|c| c.kind == CoreKind::E).count();
     let lp_cnt = cores.iter().filter(|c| c.kind == CoreKind::LpE).count();
 
-    // Header row: title + core type breakdown + unified clock scale label
     ui.horizontal(|ui| {
         let summary = if lp_cnt > 0 {
             format!("P:{p_cnt} / E:{e_cnt} / LP:{lp_cnt}")
@@ -1642,24 +1442,16 @@ fn draw_core_detail_panel(
         } else {
             format!("{count}T")
         };
-        let hdr = match lang {
-            Lang::Ko => format!("코어별 부하 & 클럭 ({count}T · {summary})"),
-            Lang::En => format!("Per-Core Load & Clocks ({count}T · {summary})"),
-        };
         ui.label(
-            RichText::new(hdr)
+            RichText::new(format!("Per-Core Load & Clocks ({count}T · {summary})"))
                 .size(12.0)
                 .strong()
                 .color(Color32::from_rgb(248, 250, 252)),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let scale_ghz = scale_mhz as f32 / 1000.0;
-            let scale_txt = match lang {
-                Lang::Ko => format!("공통 스케일: 0 ~ {scale_ghz:.1} GHz"),
-                Lang::En => format!("Unified Scale: 0 ~ {scale_ghz:.1} GHz"),
-            };
             ui.label(
-                RichText::new(scale_txt)
+                RichText::new(format!("Unified Scale: 0 ~ {scale_ghz:.1} GHz"))
                     .size(11.0)
                     .strong()
                     .color(Color32::from_rgb(56, 189, 248)),
@@ -1667,27 +1459,22 @@ fn draw_core_detail_panel(
         });
     });
 
-    // Mini legend row
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.label(
-            RichText::new(t(lang, "[P] 성능 코어", "[P] P-Core"))
+            RichText::new("[P] P-Core")
                 .size(10.5)
                 .color(Color32::from_rgb(245, 158, 11)),
         );
         ui.label(
-            RichText::new(t(lang, "[E] 효율 코어", "[E] E-Core"))
+            RichText::new("[E] E-Core")
                 .size(10.5)
                 .color(Color32::from_rgb(56, 189, 248)),
         );
         ui.label(
-            RichText::new(t(
-                lang,
-                "■ 현재 클럭   │ MAX 클럭 (실제 터보 포함 · 동일 축)",
-                "■ Current Clock   │ MAX Clock (real Turbo · same scale)",
-            ))
-            .size(10.5)
-            .color(Color32::from_rgb(148, 163, 184)),
+            RichText::new("■ Current Clock   │ MAX Clock (real Turbo · hardware scale)")
+                .size(10.5)
+                .color(Color32::from_rgb(148, 163, 184)),
         );
     });
 
@@ -1695,14 +1482,13 @@ fn draw_core_detail_panel(
 
     if cores.is_empty() {
         ui.label(
-            RichText::new(t(lang, "코어 데이터 수집 중...", "Collecting per-core telemetry..."))
+            RichText::new("Collecting per-core telemetry...")
                 .size(11.5)
                 .color(Color32::from_rgb(100, 116, 139)),
         );
         return;
     }
 
-    // 2 columns x N/2 rows for generous readability per core
     let cols = 2usize;
     let rows = (count + cols - 1) / cols;
     let avail_w = ui.available_width();
@@ -1718,7 +1504,6 @@ fn draw_core_detail_panel(
         .show(ui, |ui| {
             for r in 0..rows {
                 for c in 0..cols {
-                    // Column-major order (C00..C07 left, C08..C15 right) so P-cores group cleanly at top-left
                     let idx = c * rows + r;
                     if let Some(core) = cores.get(idx) {
                         draw_single_core_row(ui, core, scale, col_w, row_h);
@@ -1767,7 +1552,6 @@ fn draw_single_core_row(
 
     let mut x = rect.left();
 
-    // 1. Core ID ("C00")
     p.text(
         Pos2::new(x, cy),
         egui::Align2::LEFT_CENTER,
@@ -1777,7 +1561,6 @@ fn draw_single_core_row(
     );
     x += 25.0;
 
-    // 2. P / E / LP badge pill
     let badge_rect = Rect::from_min_size(Pos2::new(x, cy - 7.0), Vec2::new(20.0, 14.0));
     p.rect(
         badge_rect,
@@ -1794,7 +1577,6 @@ fn draw_single_core_row(
     );
     x += 24.0;
 
-    // 3. CPU Usage % text (" 24%")
     let pct = core.usage_pct.clamp(0.0, 100.0);
     let load_col = if pct >= 75.0 {
         Color32::from_rgb(239, 68, 68)
@@ -1812,7 +1594,6 @@ fn draw_single_core_row(
     );
     x += 30.0;
 
-    // 4. Mini Load bar (32px)
     let load_bar = Rect::from_min_size(Pos2::new(x, cy - 4.0), Vec2::new(32.0, 8.0));
     p.rect_filled(load_bar, Rounding::same(3.0), Color32::from_rgb(15, 23, 42));
     let lw = (load_bar.width() * (pct / 100.0)).max(if pct > 0.5 { 2.0 } else { 0.0 });
@@ -1823,15 +1604,12 @@ fn draw_single_core_row(
     );
     x += 38.0;
 
-    // 5. Right-aligned Clock text ("3.72/4.10G") — reserve 76px on right
     let clk_text_w = 76.0_f32;
     let clk_bar_w = (rect.right() - x - clk_text_w - 6.0).max(40.0);
     let clk_bar = Rect::from_min_size(Pos2::new(x, cy - 5.0), Vec2::new(clk_bar_w, 10.0));
 
-    // Unified-scale background track (0 .. scale_mhz)
     p.rect_filled(clk_bar, Rounding::same(3.0), Color32::from_rgb(11, 18, 32));
 
-    // Core's Peak/MAX MHz capacity band on the unified scale
     let max_ratio = (core.max_mhz as f32 / scale_mhz).clamp(0.0, 1.0);
     let max_x = clk_bar.left() + clk_bar.width() * max_ratio;
     p.rect_filled(
@@ -1840,7 +1618,6 @@ fn draw_single_core_row(
         Color32::from_rgb(38, 52, 74),
     );
 
-    // Core's live Current Turbo MHz fill on the unified scale
     let cur_ratio = (core.current_mhz as f32 / scale_mhz).clamp(0.0, 1.0);
     let cur_w = (clk_bar.width() * cur_ratio).max(if core.current_mhz > 0 { 2.0 } else { 0.0 });
     p.rect_filled(
@@ -1849,7 +1626,6 @@ fn draw_single_core_row(
         clk_col,
     );
 
-    // Subtle Base clock reference tick
     let base_ratio = (core.base_mhz as f32 / scale_mhz).clamp(0.0, 1.0);
     let base_x = clk_bar.left() + clk_bar.width() * base_ratio;
     p.line_segment(
@@ -1857,13 +1633,11 @@ fn draw_single_core_row(
         Stroke::new(1.0_f32, Color32::from_rgb(100, 116, 139)),
     );
 
-    // Crisp vertical MAX tick marker
     p.line_segment(
         [Pos2::new(max_x, clk_bar.top() - 1.0), Pos2::new(max_x, clk_bar.bottom() + 1.0)],
         Stroke::new(1.5_f32, Color32::from_rgb(226, 232, 240)),
     );
 
-    // Exact Current / MAX GHz readout (decimal GHz)
     let cur_ghz = core.current_mhz as f32 / 1000.0;
     let max_ghz = core.max_mhz as f32 / 1000.0;
     p.text(
@@ -1875,28 +1649,19 @@ fn draw_single_core_row(
     );
 }
 
-fn install_korean_font(ctx: &egui::Context) {
+fn install_system_font(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    let candidates = [
-        r"C:\Windows\Fonts\malgun.ttf",
-        r"C:\Windows\Fonts\malgunbd.ttf",
-        r"C:\Windows\Fonts\gulim.ttc",
-    ];
+    let candidates = [r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf"];
     for path in candidates {
         if let Ok(bytes) = fs::read(path) {
             fonts
                 .font_data
-                .insert("korean".to_owned(), FontData::from_owned(bytes));
+                .insert("win_ui".to_owned(), FontData::from_owned(bytes));
             fonts
                 .families
                 .entry(FontFamily::Proportional)
                 .or_default()
-                .insert(0, "korean".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("korean".to_owned());
+                .insert(0, "win_ui".to_owned());
             break;
         }
     }
@@ -1930,7 +1695,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Fan Optimizer For Galaxy Book — 갤럭시북 저소음·발열 최적화")
+            .with_title("Fan Optimizer For Galaxy Book — Quiet & Thermal Manager")
             .with_icon(win_icon)
             .with_inner_size([1260.0, 790.0])
             .with_min_inner_size([1060.0, 680.0])
@@ -1941,6 +1706,6 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Fan Optimizer For Galaxy Book",
         options,
-        Box::new(move |cc| Ok(Box::new(FanMonitorApp::new(cc, start_minimized)))),
+        Box::new(move |cc| Ok(Box::new(FanOptimizerApp::new(cc, start_minimized)))),
     )
 }

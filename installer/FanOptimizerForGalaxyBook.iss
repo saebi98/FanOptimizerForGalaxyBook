@@ -1,7 +1,8 @@
-; Inno Setup 6 Script for FanOptimizerForGalaxyBook
-; Builds a bilingual (Korean/English) per-user Windows Installer (no admin required)
+; Inno Setup 6 Script for Fan Optimizer For Galaxy Book
+; English-only, All-Users installation (no install-mode selection popup)
 
-#define MyAppName "FanOptimizerForGalaxyBook"
+#define MyAppName "Fan Optimizer For Galaxy Book"
+#define MyAppShortName "FanOptimizerForGalaxyBook"
 #define MyAppVersion "1.0.0"
 #define MyAppPublisher "saebi98"
 #define MyAppURL "https://github.com/saebi98/FanOptimizerForGalaxyBook"
@@ -14,10 +15,9 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
-DefaultDirName={autopf}\{#MyAppName}
+DefaultDirName={autopf}\{#MyAppShortName}
 DefaultGroupName={#MyAppName}
-PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequired=admin
 OutputDir=..\dist
 OutputBaseFilename=FanOptimizerForGalaxyBook_Setup_v{#MyAppVersion}
 SetupIconFile=..\app_icon.ico
@@ -30,7 +30,6 @@ CloseApplications=yes
 RestartApplications=no
 
 [Languages]
-Name: "korean"; MessagesFile: "compiler:Languages\Korean.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -49,8 +48,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\logs"
-Type: files; Name: "{app}\config.json"
+Type: filesandordirs; Name: "{localappdata}\{#MyAppShortName}"
 
 [UninstallRun]
 Filename: "reg.exe"; Parameters: "delete HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v FanOptimizerForGalaxyBook /f"; Flags: runhidden; RunOnceId: "RemoveAutoStart"

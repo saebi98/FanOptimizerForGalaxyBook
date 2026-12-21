@@ -8,7 +8,7 @@ use std::process::Command;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
 use winreg::RegKey;
 
-use crate::i18n::{profile_texts, t, Lang};
+use crate::i18n::profile_texts;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -239,7 +239,6 @@ pub fn find_builtin(id: &str) -> Option<&'static BuiltinProfile> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub language: String,
     pub active_profile_id: String,
     pub poll_interval_sec: f32,
     pub enable_gpu_polling: bool,
@@ -258,7 +257,6 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            language: "ko".to_string(),
             active_profile_id: "balanced".to_string(),
             poll_interval_sec: 2.0,
             enable_gpu_polling: false,
@@ -433,7 +431,6 @@ pub fn apply_power_values(
 pub fn apply_profile_by_id(
     profile_id: &str,
     custom: &CustomPreset,
-    lang: Lang,
 ) -> (bool, String, PowerSettingsState) {
     let ok = if profile_id == "custom" {
         apply_power_values(
@@ -462,21 +459,17 @@ pub fn apply_profile_by_id(
     };
 
     let new_state = read_current_power_state();
-    let (name, _, _) = profile_texts(profile_id, lang);
+    let (name, _, _) = profile_texts(profile_id);
     let msg = if ok {
-        match lang {
-            Lang::Ko => format!("'{name}' 모드가 적용되었습니다."),
-            Lang::En => format!("'{name}' mode applied."),
-        }
+        format!("'{name}' mode applied.")
     } else {
-        t(lang, "전원 설정 적용 중 일부 오류가 발생했습니다.", "Error applying power settings.").to_string()
+        "Error applying power settings.".to_string()
     };
     (ok, msg, new_state)
 }
 
 pub fn restore_original_snapshot(
     snap: &PowerSettingsState,
-    lang: Lang,
 ) -> (bool, String, PowerSettingsState) {
     let ok = apply_power_values(
         &snap.overlay_guid,
@@ -490,9 +483,9 @@ pub fn restore_original_snapshot(
     );
     let new_state = read_current_power_state();
     let msg = if ok {
-        t(lang, "원래 Windows 전원 설정으로 복원되었습니다.", "Restored original Windows power settings.").to_string()
+        "Restored original Windows power settings.".to_string()
     } else {
-        t(lang, "원본 설정 복원 중 오류가 발생했습니다.", "Error restoring original settings.").to_string()
+        "Error restoring original settings.".to_string()
     };
     (ok, msg, new_state)
 }
@@ -515,19 +508,15 @@ pub fn set_windows_autostart(enabled: bool) -> bool {
     }
 }
 
-pub fn open_samsung_settings(lang: Lang) -> String {
+pub fn open_samsung_settings() -> String {
     let family = "SAMSUNGELECTRONICSCO.LTD.SamsungSettings1.5_3c1yjt4zspk6g";
     let res = Command::new("explorer.exe")
         .arg(format!("shell:AppsFolder\\{family}!App"))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn();
     match res {
-        Ok(_) => t(
-            lang,
-            "Samsung Settings를 열었습니다. '성능' 메뉴 또는 Fn+F11로 '조용함/무소음'을 선택하세요.",
-            "Opened Samsung Settings. Select Quiet/Silent in Performance or press Fn+F11.",
-        )
-        .to_string(),
+        Ok(_) => "Opened Samsung Settings. Select Quiet/Silent in Performance or press Fn+F11."
+            .to_string(),
         Err(e) => format!("Samsung Settings error: {e}"),
     }
 }
